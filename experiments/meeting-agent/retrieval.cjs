@@ -26,7 +26,7 @@ function followUp({query,segments,weights,knownTasks=[],proposalId}){
   const hit=search(query,segments,weights).find(h=>/^Action:/i.test(h.excerpt));
   if(!hit)return {status:'insufficient_evidence'};
   const body=hit.excerpt.replace(/^Action:\s*/i,'').trim();
-  if(!body)return {status:'insufficient_evidence'};
+  if(!body||/^(?:do not|don't|never|cancel|skip|hold off|hold on)\b/i.test(body))return {status:'insufficient_evidence'};
   if(knownTasks.some(t=>canonical(t)===canonical(body)))return {status:'duplicate',source:hit.source};
   return {status:'proposed',proposal:{proposalId,title:'Meeting follow-up',body,sources:[hit.source]}};
 }
