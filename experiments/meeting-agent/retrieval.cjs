@@ -1,4 +1,5 @@
 // Offline proof of concept; catalog supplied by the application's authorized read layer.
+const {searchLocal}=require('./search-local.cjs');
 const tokens=s=>Array.from(new Set(s.toLowerCase().match(/[a-z0-9]+/g)||[]));
 const features=(q,s)=>{const a=tokens(q),b=tokens(s.text);return [a.filter(t=>b.includes(t)).length/Math.max(a.length,1), +/\b(decided\b|agreed\b|action:)/.test(s.text.toLowerCase()), +s.text.toLowerCase().includes(q.toLowerCase())];};
 const dot=(a,b)=>a.reduce((n,x,i)=>n+x*b[i],0);
@@ -23,7 +24,8 @@ function search(q,segments,w) {
 const canonical=s=>tokens(s).sort().join(' ');
 function followUp({query,segments,weights,knownTasks=[],proposalId}){
   if(typeof proposalId!=='string'||!proposalId)throw Error('proposalId required');
-  const hit=search(query,segments,weights).find(h=>/^Action:/i.test(h.excerpt));
+  const results=weights?search(query,segments,weights):searchLocal(query,segments);
+  const hit=results.find(h=>/^Action:/i.test(h.excerpt));
   if(!hit)return {status:'insufficient_evidence'};
   const body=hit.excerpt.replace(/^Action:\s*/i,'').trim();
   if(!body||/^(?:do not|don't|never|cancel|skip|hold off|hold on)\b/i.test(body))return {status:'insufficient_evidence'};
@@ -38,4 +40,4 @@ async function saveApproved({ownerId,proposalId,approvalStore,writer}){
   if(!approved||approved.ownerId!==ownerId||approved.proposal?.proposalId!==proposalId)throw Error('approval required');
   return writer.create(ownerId,approved.proposal,{idempotencyKey:proposalId});
 }
-module.exports={train,search,followUp,saveApproved};
+module.exports={train,search,searchLocal,followUp,saveApproved};
