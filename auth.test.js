@@ -6,7 +6,7 @@ import express from "express";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, backup } from "node:sqlite";
 import { authConfig, createAuthRouter } from "./auth.js";
 
 const origin = "http://127.0.0.1:3000";
@@ -166,6 +166,95 @@ test("created accounts, independent cookies, and throttle survive reopen", async
     } finally { disk.close(); }
   } finally {
     await restarted.stop();
+    await rm(dir,{recursive:true,force:true});
+  }
+});
+
+test("recovery codes are hashed, survive restart, rotate, and reset once across concurrent requests", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "videomeet-recov-fixture-"));
+  const dbPath = join(dir, "auth.sqlite");
+  const config = authConfig({ VIDEOMEET_AUTH_ENABLED:"true", VIDEOMEET_AUTH_ORIGIN:origin, VIDEOMEET_AUTH_DB_PATH:dbPath });
+  const api = await useApi(t, {maxAttempts:30},config);
+  const postBody = (body,cookie) => ({method:"POST",body,cookie});
+  const readCookie = (r) => r.headers.get("set-cookie").split(";")[0];
+  let restarted;
+  try {
+    const signup = await api("signup",post);
+    const owner = await signup.json();
+    const cookie = readCookie(signup);
+    const duplicateDevice = readCookie(await api("login",post));
+    const other = readCookie(await api("signup",postBody({username:"Fictional-Outsider",password:"other-fixture-password"})));
+    assert.equal((await api("recovery-codes",postBody({password}))).status,401);
+    assert.equal((await api("recovery-codes",postBody({password:"wrong"},cookie))).status,401);
+    const first = await api("recovery-codes",postBody({password},cookie));
+    assert.equal(first.status,201);
+    assert.equal(first.headers.get("cache-control"),"no-store");
+    const original = (await first.json()).codes;
+    assert.equal(original.length,8);
+    assert.equal(new Set(original).size,8);
+    const second = await api("recovery-codes",postBody({password},cookie));
+    const codes = (await second.json()).codes;
+    assert.ok(codes.every(code=>!original.includes(code)));
+    assert.deepEqual(await (await api("recovery-codes",{cookie})).json(),{remaining:8});
+    const disk = new DatabaseSync(dbPath,{readOnly:true});
+    try {
+      const hashes = disk.prepare("SELECT digest FROM recovery_codes").all();
+      assert.equal(hashes.length,8);
+      assert.ok(hashes.every(({digest})=> /^[a-f0-9]{64}$/.test(digest) && !codes.some(code=>code.replaceAll("-","").toLowerCase()===digest)));
+    } finally { disk.close(); }
+    await api.stop();
+
+    restarted = await useApi(t,{maxAttempts:30},config);
+    const newPassword="updated-fictional-password";
+    const recover = (code, target=username) => restarted("recover",postBody({username:target,code,newPassword}));
+    assert.equal((await recover(original[0])).status,401);
+    assert.equal((await recover(codes[0],"Fictional-Outsider")).status,401);
+    const race = await Promise.all([recover(codes[0]),recover(codes[0].toLowerCase().replaceAll("-",""))]);
+    assert.deepEqual(race.map(r=>r.status).sort(),[204,401]);
+    assert.equal((await recover(codes[1])).status,401);
+    for (const token of [cookie,duplicateDevice]) {
+      assert.deepEqual(await (await restarted("session",{cookie:token})).json(),{authenticated:false});
+    }
+    assert.equal((await (await restarted("session",{cookie:other})).json()).authenticated,true);
+    assert.equal((await restarted("login",post)).status,401);
+    const login = await restarted("login",postBody({username,password:newPassword}));
+    assert.equal(login.status,200);
+    assert.equal((await login.json()).user.id,owner.user.id);
+    assert.deepEqual(await (await restarted("recovery-codes",{cookie:readCookie(login)})).json(),{remaining:0});
+  } finally {
+    await api.stop();
+    await restarted?.stop();
+    await rm(dir,{recursive:true,force:true});
+  }
+});
+
+test("live SQLite backup includes fictional identity; restored sessions and codes must be revoked", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "videomeet-backup-fixture-"));
+  const dbPath=join(dir,"auth.sqlite");
+  const target=join(dir,"restored.sqlite");
+  const config=authConfig({VIDEOMEET_AUTH_ENABLED:"true",VIDEOMEET_AUTH_ORIGIN:origin,VIDEOMEET_AUTH_DB_PATH:dbPath});
+  const api=await useApi(t,{maxAttempts:20},config);
+  let restored;
+  try {
+    const first=await api("signup",post);
+    const cookie=first.headers.get("set-cookie").split(";")[0];
+    assert.equal((await api("recovery-codes",{method:"POST",body:{password},cookie})).status,201);
+    const source=new DatabaseSync(dbPath,{readOnly:true});
+    try { await backup(source,target); } finally { source.close(); }
+    const disk=new DatabaseSync(target);
+    try {
+      assert.equal(disk.prepare("SELECT COUNT(*) AS n FROM accounts").get().n,1);
+      assert.equal(disk.prepare("SELECT COUNT(*) AS n FROM recovery_codes").get().n,8);
+      disk.exec("BEGIN IMMEDIATE; DELETE FROM sessions; DELETE FROM recovery_codes; COMMIT");
+    } finally { disk.close(); }
+    restored=await useApi(t,{maxAttempts:20},{...config,dbPath:target});
+    assert.deepEqual(await (await restored("session",{cookie})).json(),{authenticated:false});
+    const login=await restored("login",post);
+    assert.equal(login.status,200);
+    assert.deepEqual(await (await restored("recovery-codes",{cookie:login.headers.get("set-cookie").split(";")[0]})).json(),{remaining:0});
+  } finally {
+    await restored?.stop();
+    await api.stop();
     await rm(dir,{recursive:true,force:true});
   }
 });
