@@ -2,7 +2,6 @@ import express from "express";
 import { Server } from "socket.io";
 import { createServer } from "http";
 import cors from "cors";
-import { authConfig, createAuthRouter } from "./auth.js";
 
 const app = express();
 const server = createServer(app);
@@ -16,6 +15,7 @@ const io = new Server(server, {
 });
 
 if (process.env.VIDEOMEET_AUTH_ENABLED === "true") {
+  const { authConfig, createAuthRouter } = await import("./auth.js");
   app.use("/auth", createAuthRouter(authConfig()));
 }
 app.use(cors());
