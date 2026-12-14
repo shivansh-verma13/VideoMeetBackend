@@ -17,6 +17,9 @@ export function openAuthStore(path = ":memory:") {
     CREATE TABLE IF NOT EXISTS sessions (key TEXT PRIMARY KEY, id TEXT NOT NULL,
       username TEXT NOT NULL, expires INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS session_expires ON sessions(expires);
+    CREATE INDEX IF NOT EXISTS sessions_owner ON sessions(id);
+    CREATE TABLE IF NOT EXISTS recovery_codes (owner TEXT NOT NULL REFERENCES accounts(id),
+      digest TEXT NOT NULL, PRIMARY KEY(owner,digest));
     CREATE TABLE IF NOT EXISTS attempts (key TEXT PRIMARY KEY, until INTEGER NOT NULL, count INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS attempt_expires ON attempts(until);
   `);
@@ -31,6 +34,25 @@ export function openAuthStore(path = ":memory:") {
   const purgeSessions = db.prepare("DELETE FROM sessions WHERE expires<=?");
   const purgeAttempts = db.prepare("DELETE FROM attempts WHERE until<=?");
   const saveSession = db.prepare("INSERT INTO sessions SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM sessions) < 1000");
+  const recoveryDelete = db.prepare("DELETE FROM recovery_codes WHERE owner=?");
+  const recoveryAdd = db.prepare("INSERT INTO recovery_codes VALUES (?,?)");
+  const recoveryGet = db.prepare("SELECT 1 FROM recovery_codes WHERE owner=? AND digest=?");
+  const recoveryCount = db.prepare("SELECT COUNT(*) AS remaining FROM recovery_codes WHERE owner=?");
+  const passwordUpdate = db.prepare("UPDATE accounts SET salt=?, expected=? WHERE id=?");
+  const revokeAll = db.prepare("DELETE FROM sessions WHERE id=?");
+
+  function transaction(fn) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   return {
     account(key) {
       const value = account.get(key);
@@ -48,9 +70,38 @@ export function openAuthStore(path = ":memory:") {
       const user = readSession.get(key,now);
       return user ? { id:user.id, username:user.username } : null;
     },
-    addSession(key, user, expires, now) {
-      purgeSessions.run(now);
-      return Boolean(saveSession.run(key,user.id,user.username,expires).changes);
+    addSession(key, user, expires, now, verification) {
+      return transaction(() => {
+        if (verification) {
+          const current = account.get(verification.key);
+          if (!current || current.id !== user.id ||
+              !Buffer.from(current.expected).equals(verification.expected)) return false;
+        }
+        purgeSessions.run(now);
+        return Boolean(saveSession.run(key,user.id,user.username,expires).changes);
+      });
+    },
+    replaceRecoveryCodes(key, userId, oldHash, sessionKey, time, digests) {
+      return transaction(() => {
+        const current = account.get(key);
+        const session = readSession.get(sessionKey, time);
+        if (!current || current.id !== userId || session?.id !== userId ||
+            !Buffer.from(current.expected).equals(oldHash)) return false;
+        recoveryDelete.run(userId);
+        for (const digest of digests) recoveryAdd.run(userId,digest);
+        return true;
+      });
+    },
+    remainingRecoveryCodes(userId) { return recoveryCount.get(userId).remaining; },
+    resetWithRecoveryCode(key, digest, salt, expected) {
+      return transaction(() => {
+        const current = account.get(key);
+        if (!current || !recoveryGet.get(current.id,digest)) return false;
+        passwordUpdate.run(salt,expected,current.id);
+        recoveryDelete.run(current.id);
+        revokeAll.run(current.id);
+        return true;
+      });
     },
     revoke(key) { revoke.run(key); },
     close() { db.close(); },
