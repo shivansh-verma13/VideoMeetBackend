@@ -19,18 +19,29 @@ export function authConfig(env = process.env) {
     const url = new URL(raw);
     const local = url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname);
     if (raw !== url.origin || (!local && url.protocol !== "https:")) return null;
-    const username = env.VIDEOMEET_AUTH_USERNAME;
-    const credential = env.VIDEOMEET_AUTH_SCRYPT;
-    if (!/^[a-zA-Z0-9_.-]{1,64}$/.test(username ?? "") ||
-        !/^[a-f0-9]{32}:[a-f0-9]{128}$/.test(credential ?? "")) return null;
-    const [salt, expected] = credential.split(":").map((part) => Buffer.from(part, "hex"));
-    return { origin: url.origin, secure: !local, username, salt, expected };
+    const list = env.VIDEOMEET_AUTH_ACCOUNTS_JSON;
+    if (list?.length > 50000) return null;
+    const entries = list ? JSON.parse(list) :
+      [{ username: env.VIDEOMEET_AUTH_USERNAME, scrypt: env.VIDEOMEET_AUTH_SCRYPT }];
+    if (!Array.isArray(entries) || entries.length < 1 || entries.length > 100) return null;
+    const accounts = new Map();
+    for (const entry of entries) {
+      const { username, scrypt: credential } = entry ?? {};
+      if (typeof username !== "string" || typeof credential !== "string" ||
+          !/^[a-zA-Z0-9_.-]{1,64}$/.test(username) ||
+          !/^[a-f0-9]{32}:[a-f0-9]{128}$/.test(credential)) return null;
+      const key = username.toLowerCase();
+      if (accounts.has(key)) return null;
+      const [salt, expected] = credential.split(":").map((part) => Buffer.from(part, "hex"));
+      accounts.set(key, { salt, expected, user: { id: "local:" + key, username } });
+    }
+    return { origin: url.origin, secure: !local, accounts };
   } catch {
     return null;
   }
 }
 
-// One configured account and process-local stores for the opt-in local slice.
+// Accounts are preprovisioned; session and throttle stores are process-local.
 export function createAuthRouter(config, { now = Date.now, maxAttempts = 5 } = {}) {
   const router = express.Router();
   const sessions = new Map();
@@ -61,22 +72,19 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5 } = {
     return next();
   });
 
-  const identity = () => ({
-    authenticated: true,
-    user: { id: "local:" + config.username, username: config.username },
-  });
+  const identity = (user) => user ? { authenticated: true, user } : { authenticated: false };
 
   function consumeSession(req, remove = false) {
     const token = readToken(req.get("cookie"));
-    if (!token) return false;
+    if (!token) return null;
     const id = hash(token);
     const session = sessions.get(id);
     if (session && (remove || session.expires <= now())) sessions.delete(id);
-    return Boolean(session && session.expires > now());
+    return session && session.expires > now() ? session.user : null;
   }
 
   router.get("/session", (req, res) => {
-    res.json(consumeSession(req) ? identity() : { authenticated: false });
+    res.json(identity(consumeSession(req)));
   });
 
   const parseCredentials = express.json({ limit: "2kb", strict: true });
@@ -99,9 +107,11 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5 } = {
     }
     runningVerifications++;
     let valid;
+    const account = config.accounts.get(username.toLowerCase());
+    const verification = account ?? config.accounts.values().next().value;
     try {
-      const actual = await derive(password, config.salt, 64);
-      valid = timingSafeEqual(actual, config.expected) && username === config.username;
+      const actual = await derive(password, verification.salt, 64);
+      valid = timingSafeEqual(actual, verification.expected) && Boolean(account);
     } catch {
       return res.status(503).json({ error: "AUTH_UNAVAILABLE" });
     } finally {
@@ -112,8 +122,8 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5 } = {
     if (sessions.size >= 1000) return res.status(503).json({ error: "AUTH_UNAVAILABLE" });
     consumeSession(req, true);
     const token = randomBytes(32).toString("hex");
-    sessions.set(hash(token), { expires: now() + duration });
-    return res.cookie(COOKIE, token, { ...cookieOptions, maxAge: duration }).json(identity());
+    sessions.set(hash(token), { expires: now() + duration, user: account.user });
+    return res.cookie(COOKIE, token, { ...cookieOptions, maxAge: duration }).json(identity(account.user));
   });
 
   router.post("/logout", (req, res) => {
