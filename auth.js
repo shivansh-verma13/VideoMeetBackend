@@ -5,6 +5,8 @@ import { openAuthStore } from "./auth-store.js";
 
 const derive = promisify(scrypt);
 const COOKIE = "videomeet_session";
+const usernamePattern = /^[a-zA-Z0-9_.-]{3,64}$/;
+const recoveryDigest = (code) => hash("videomeet-recovery-v1:" + code);
 const hash = (value) => createHash("sha256").update(value).digest("hex");
 
 function readToken(header = "") {
@@ -89,11 +91,11 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5 } = {
   router.sessionUser = (req) => config ? consumeSession(req) : null;
   router.close = () => store?.close();
 
-  function startSession(req, res, user, status = 200) {
+  function startSession(req, res, user, status = 200, verification) {
     const time = now();
     consumeSession(req, true);
     const token = randomBytes(32).toString("hex");
-    if (!store.addSession(hash(token), user, time + duration, time)) {
+    if (!store.addSession(hash(token), user, time + duration, time, verification)) {
       return res.status(503).json({ error: "AUTH_UNAVAILABLE" });
     }
     return res.status(status).cookie(COOKIE, token, { ...cookieOptions, maxAge: duration }).json(identity(user));
@@ -122,7 +124,8 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5 } = {
     runningVerifications++;
     let valid;
     const key = username.toLowerCase();
-    const account = store.account(key) ?? config.accounts.get(key);
+    const registered = store.account(key);
+    const account = registered ?? config.accounts.get(key);
     const verification = account ?? dummy;
     try {
       const actual = await derive(password, verification.salt, 64);
@@ -133,7 +136,7 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5 } = {
       runningVerifications--;
     }
     if (!valid) return res.status(401).json({ error: "INVALID_CREDENTIALS" });
-    return startSession(req, res, account.user);
+    return startSession(req, res, account.user, 200, registered && { key, expected: registered.expected });
   }));
 
   router.post("/signup", (req, res, next) => {
@@ -141,7 +144,7 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5 } = {
     return next();
   }, throttle, parseCredentials, handleAsync(async (req, res) => {
     const { username, password } = req.body ?? {};
-    if (typeof username !== "string" || !/^[a-zA-Z0-9_.-]{3,64}$/.test(username) ||
+    if (typeof username !== "string" || !usernamePattern.test(username) ||
         typeof password !== "string" || password.length < 12 || password.length > 256) {
       return res.status(400).json({ error: "INVALID_SIGNUP" });
     }
@@ -158,7 +161,67 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5 } = {
     }
     const user = config.accounts.has(key) ? null : store.signup(key, username, salt, expected);
     if (!user) return res.status(409).json({ error: "USERNAME_UNAVAILABLE" });
-    return startSession(req, res, user, 201);
+    return startSession(req, res, user, 201, { key, expected });
+  }));
+
+  const invalidAuth = (res) => res.status(401).json({ error: "INVALID_CREDENTIALS" });
+  function recoverableAccount(req) {
+    const user = consumeSession(req);
+    if (!user) return null;
+    const key = user.username.toLowerCase();
+    const account = store.account(key);
+    return account?.user.id === user.id ? { key, account, user } : null;
+  }
+
+  router.get("/recovery-codes", (req, res) => {
+    const owner = recoverableAccount(req);
+    if (!owner) return invalidAuth(res);
+    return res.json({ remaining: store.remainingRecoveryCodes(owner.user.id) });
+  });
+
+  router.post("/recovery-codes", throttle, parseCredentials, handleAsync(async (req, res) => {
+    const owner = recoverableAccount(req);
+    const { password } = req.body ?? {};
+    if (!owner || typeof password !== "string" || password.length < 1 || password.length > 256) {
+      return invalidAuth(res);
+    }
+    runningVerifications++;
+    let derived;
+    try {
+      derived = await derive(password, owner.account.salt, 64);
+    } finally {
+      runningVerifications--;
+    }
+    if (!timingSafeEqual(derived, owner.account.expected)) return invalidAuth(res);
+    const rawCodes = Array.from({length:8}, () => randomBytes(16).toString("hex").toUpperCase());
+    const sessionKey = hash(readToken(req.get("cookie")));
+    if (!store.replaceRecoveryCodes(owner.key,owner.user.id,owner.account.expected,sessionKey,now(),rawCodes.map(recoveryDigest))) {
+      return invalidAuth(res);
+    }
+    return res.status(201).json({ codes: rawCodes.map((code) => code.match(/.{8}/g).join("-")) });
+  }));
+
+  router.post("/recover", throttle, parseCredentials, handleAsync(async (req, res) => {
+    if (!config.dbPath) return res.status(503).json({error:"RECOVERY_UNAVAILABLE"});
+    const { username, code, newPassword } = req.body ?? {};
+    if (typeof username !== "string" || !usernamePattern.test(username) ||
+        typeof code !== "string" || !/^(?:[A-Fa-f0-9]{32}|[A-Fa-f0-9]{8}(?:-[A-Fa-f0-9]{8}){3})$/.test(code) ||
+        typeof newPassword !== "string" || newPassword.length < 12 || newPassword.length > 256) {
+      return invalidAuth(res);
+    }
+    const normalized = code.replaceAll("-", "").toUpperCase();
+    const salt = randomBytes(16);
+    runningVerifications++;
+    let expected;
+    try {
+      expected = await derive(newPassword, salt, 64);
+    } finally {
+      runningVerifications--;
+    }
+    if (!store.resetWithRecoveryCode(username.toLowerCase(), recoveryDigest(normalized), salt, expected)) {
+      return invalidAuth(res);
+    }
+    return res.clearCookie(COOKIE, cookieOptions).sendStatus(204);
   }));
 
   router.post("/logout", (req, res) => {
