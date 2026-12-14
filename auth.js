@@ -139,7 +139,7 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5 } = {
   router.post("/signup", (req, res, next) => {
     if (!config.dbPath) return res.status(503).json({ error: "SIGNUP_UNAVAILABLE" });
     return next();
-  }, throttle, parseCredentials, async (req, res) => {
+  }, throttle, parseCredentials, handleAsync(async (req, res) => {
     const { username, password } = req.body ?? {};
     if (typeof username !== "string" || !/^[a-zA-Z0-9_.-]{3,64}$/.test(username) ||
         typeof password !== "string" || password.length < 12 || password.length > 256) {
