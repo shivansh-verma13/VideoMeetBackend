@@ -88,3 +88,20 @@ test("expired sessions fail even with a retained browser cookie", async (t) => {
   time += 8 * 60 * 60 * 1000 + 1;
   assert.equal((await (await request("session", { cookie: token })).json()).authenticated, false);
 });
+
+test("independent preprovisioned accounts cannot reuse each other's passwords or sessions", async (t) => {
+  const second = { username: "Fictional-Guest", scrypt: salt.toString("hex") + ":" + scryptSync("fixture-other-password", salt, 64).toString("hex") };
+  const first = { username, scrypt: fixtureEnv.VIDEOMEET_AUTH_SCRYPT };
+  assert.equal(authConfig({ ...fixtureEnv, VIDEOMEET_AUTH_ACCOUNTS_JSON: JSON.stringify([first, { ...first, username: username.toUpperCase() }]) }), null);
+  const request = await useApi(t, {}, authConfig({ ...fixtureEnv, VIDEOMEET_AUTH_ACCOUNTS_JSON: JSON.stringify([first, second]) }));
+  const bad = await request("login", { ...post, body: { username: second.username, password } });
+  assert.equal(bad.status, 401);
+  const one = await request("login", post);
+  const two = await request("login", { ...post, body: { username: second.username, password: "fixture-other-password" } });
+  const cookieOne = one.headers.get("set-cookie").split(";")[0];
+  const cookieTwo = two.headers.get("set-cookie").split(";")[0];
+  assert.equal((await (await request("session", { cookie: cookieOne })).json()).user.id, "local:" + username);
+  assert.equal((await (await request("session", { cookie: cookieTwo })).json()).user.id, "local:fictional-guest");
+  await request("logout", {method:"POST", cookie: cookieTwo});
+  assert.equal((await (await request("session", {cookie:cookieOne})).json()).authenticated, true);
+});
