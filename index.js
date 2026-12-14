@@ -14,6 +14,10 @@ const io = new Server(server, {
   },
 });
 
+if (process.env.VIDEOMEET_AUTH_ENABLED === "true") {
+  const { authConfig, createAuthRouter } = await import("./auth.js");
+  app.use("/auth", createAuthRouter(authConfig()));
+}
 app.use(cors());
 
 const PORT = process.env.PORT || 5000;
