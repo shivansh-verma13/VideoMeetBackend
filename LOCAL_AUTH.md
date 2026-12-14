@@ -1,14 +1,22 @@
-# Local VideoMeet auth (opt-in prototype)
+# Independent VideoMeet signup and sign-in
 
-VideoMeet auth is independent of Notes. Guests can still use sample flows. No signup, reset, persistence across process restarts, or configured live account is provided by this slice. The auth endpoints use one or more preprovisioned accounts for local testing and are not registered unless `VIDEOMEET_AUTH_ENABLED=true`.
+Guest/sample use and Notes sign-in remain independent. This draft adds self-service VideoMeet signup. No production configuration, migration or deployment is included.
 
-Set `VIDEOMEET_AUTH_ORIGIN` to the exact UI origin (no trailing slash), `VIDEOMEET_AUTH_USERNAME` to a fictional account identifier, and `VIDEOMEET_AUTH_SCRYPT` to `<16-byte salt hex>:<64-byte scrypt hash hex>`. Use a fresh random salt and Node's default scrypt parameters. Do not put a real password or hash in committed source or pass a real password as a shell argument. For local development only, use localhost on both sides or 127.0.0.1 on both sides, with distinct ports if needed. HTTPS origins set Secure and SameSite=None; real browsers and hosting would need a deliberately reviewed same-site deployment strategy before rollout.
+- The auth module uses built-in SQLite (Node 22.13+; verified on Node 24). SQLite and the auth routes are not loaded unless `VIDEOMEET_AUTH_ENABLED=true`.
+- Set `VIDEOMEET_AUTH_ORIGIN` to the exact UI origin without a trailing slash; use the same localhost hostname on both sides for development. Hosted origins must use HTTPS.
+- Set `VIDEOMEET_AUTH_DB_PATH` to a dedicated SQLite file inside an existing private, writable **persistent** directory outside the repository. Keep the DB, WAL and SHM private. Without it, signup returns 503 and any preprovisioned login sessions are in-memory only.
+- Optional fixtures: `VIDEOMEET_AUTH_ACCOUNTS_JSON` is an array of objects with `username` and `scrypt` fields (maximum 100). The legacy `VIDEOMEET_AUTH_USERNAME` and `VIDEOMEET_AUTH_SCRYPT` configure one account. Hash format: 16-byte salt hex, colon, 64-byte hash hex (Node default scrypt). Do not commit real credentials.
+- Run `npm ci` and `node --test auth.test.js`.
 
-For more than one fictional account, set `VIDEOMEET_AUTH_ACCOUNTS_JSON` to an array of objects with `username` and `scrypt` fields (maximum 100). This takes precedence over the single-account fields; duplicate usernames ignoring case are rejected. This is configuration-based preprovisioning, not user registration.
+## HTTP contract
 
-- `GET /auth/session`: `{authenticated:false}`, or `{authenticated:true,user:{id,username}}`.
-- `POST /auth/login`: JSON `{username,password}`, with the exact Origin and credentialed fetch. Returns authenticated session JSON, or 401/429. Rotates any session presented on successful login.
-- `POST /auth/logout`: exact Origin and credentialed fetch, returns 204 and revokes the presented session.
-- Missing feature flag: routes are not mounted. Flag on with invalid configuration: 503. No Notes cookie or credential is read. The cookie is HttpOnly and scoped to /auth; token bytes are random, only their hashes are stored.
+Use `credentials: 'include'`. Mutations require the exact Origin. The server issues an HttpOnly cookie; only the SHA-256 token hash is stored. The auth router exposes `sessionUser(req)` for same-backend adapters under the `/auth` cookie path. Never forward the cookie to Notes.
 
-Run local regression tests with `npm ci` and `node --test auth.test.js`. The in-process session and throttle stores intentionally reset on process exit; shared durable storage, multi-user account management, HTTPS/cookie behavior under target browser policies, and approved hosting rollout are future work. Keep the feature disabled on existing production services.
+- `POST /auth/signup` with `{username,password}`: 201 plus `{authenticated:true,user:{id,username}}` and session. Username 3–64 ASCII letters/digits/hyphen/period/underscore, case-insensitively unique. Password 12–256 characters. 400 invalid input, 409 username unavailable, 429 throttled.
+- `POST /auth/login`: same identity payload, 401 invalid credentials, 429 throttled.
+- `GET /auth/session`: identity payload or `{authenticated:false}`.
+- `POST /auth/logout`: 204 and revokes the presented session only. Reauthentication rotates the presented session; sessions expire after eight hours.
+
+## Limits
+
+Verified on one local SQLite file over HTTP, including shutdown/reopen, with fictional accounts. A production host needs persistent storage, backup/restore testing, a reviewed proxy/rate-limit setup, browser testing for same-site cookies, and operational abuse controls. This is not a shared multi-host store. Email verification, password recovery, and account administration are not included.
