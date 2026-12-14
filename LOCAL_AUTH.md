@@ -19,4 +19,20 @@ Use `credentials: 'include'`. Mutations require the exact Origin. The server iss
 
 ## Limits
 
-Verified on one local SQLite file over HTTP, including shutdown/reopen, with fictional accounts. A production host needs persistent storage, backup/restore testing, a reviewed proxy/rate-limit setup, browser testing for same-site cookies, and operational abuse controls. This is not a shared multi-host store. Email verification, password recovery, and account administration are not included.
+Verified on one local SQLite file over HTTP, including shutdown/reopen, with fictional accounts. A production host needs persistent storage, backup/restore testing, a reviewed proxy/rate-limit setup, browser testing for same-site cookies, and operational abuse controls. This is not a shared multi-host store. Email verification, email-based reset and account administration are not included.
+
+## Provider-free recovery codes
+
+Accounts created via signup can generate eight 128-bit backup codes. This is **not email reset**. Users must generate and save codes while they still know their password. If they have no valid code and are locked out, this flow cannot restore access. Store the codes privately (for example in a password manager), never in logs or support messages.
+
+- `GET /auth/recovery-codes`: current registered session only, returns `{remaining}`, never plaintext.
+- `POST /auth/recovery-codes` with `{password}`: current registered session plus password, 201 `{codes:[...]}`. Response is no-store. New issuance atomically invalidates all earlier codes; the DB stores only hashes.
+- `POST /auth/recover` with `{username,code,newPassword}`: signed-out supported. 204 means the password changed, all of that account’s codes and sessions were revoked, and the present cookie was cleared. Sign in with the new password and generate a new set. Invalid username/code or replay gives the same 401; all password-sensitive steps share the durable throttle.
+- Account recovery is not available for environment-provisioned fixtures. No email, API provider, Notes account or billing setup is involved.
+
+## SQLite backup and restore drill
+
+1. Keep the live DB and its WAL/SHM in a private persistent directory with restricted OS permissions. Treat backups as credential data; use approved encrypted storage and restrict access. Never commit or send these files in chat.
+2. Use SQLite’s backup API (or an approved SQLite backup utility) to create a **new** destination inside that private directory. Do not copy the live main DB alone while WAL writes are possible. Verify an isolated restore and run `PRAGMA integrity_check` before considering rollout.
+3. Keep restored auth offline. A restore can roll back credential changes and resurrect sessions or unused recovery codes. In the restore copy, revoke saved sessions and codes in one transaction: `BEGIN IMMEDIATE; DELETE FROM sessions; DELETE FROM recovery_codes; COMMIT;` before exposing any restored path. Roll forward credential changes from a trusted source; if freshness cannot be proven, keep affected accounts offline until credentials are safely reprovisioned. Clearing tokens alone does **not** prove old passwords are safe.
+4. The local fixture suite proved an online SQLite backup captured account records, a clean restored copy did not accept old sessions/codes, and a fictional identity could sign in. This is not evidence of managed hosting storage, production backup retention or production restore readiness.
