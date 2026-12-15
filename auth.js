@@ -1,0 +1,241 @@
+import express from "express";
+import { createHash, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
+import { promisify } from "node:util";
+import { openAuthStore } from "./auth-store.js";
+
+const derive = promisify(scrypt);
+const cookieName = (secure) => secure ? "__Host-videomeet_session" : "videomeet_session";
+const usernamePattern = /^[a-zA-Z0-9_.-]{3,64}$/;
+const recoveryDigest = (code) => hash("videomeet-recovery-v1:" + code);
+const hash = (value) => createHash("sha256").update(value).digest("hex");
+
+function readToken(header = "", cookie) {
+  const parts = header.split(";").map(part => part.trim()).filter(part => part.startsWith(cookie + "="));
+  const token = parts.length === 1 ? parts[0].slice(cookie.length + 1) : null;
+  return /^[a-f0-9]{64}$/.test(token ?? "") ? token : null;
+}
+
+export function authConfig(env = process.env) {
+  if (env.VIDEOMEET_AUTH_ENABLED !== "true") return null;
+  try {
+    const raw = env.VIDEOMEET_AUTH_ORIGIN;
+    const url = new URL(raw);
+    const local = url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname);
+    if (raw !== url.origin || (!local && url.protocol !== "https:")) return null;
+    const list = env.VIDEOMEET_AUTH_ACCOUNTS_JSON;
+    if (list?.length > 50000) return null;
+    const dbPath = env.VIDEOMEET_AUTH_DB_PATH || null;
+    const legacy = env.VIDEOMEET_AUTH_USERNAME || env.VIDEOMEET_AUTH_SCRYPT;
+    const entries = list ? JSON.parse(list) : legacy ?
+      [{ username: env.VIDEOMEET_AUTH_USERNAME, scrypt: env.VIDEOMEET_AUTH_SCRYPT }] : [];
+    if (!Array.isArray(entries) || (!dbPath && !entries.length) || entries.length > 100 ||
+        dbPath === ":memory:" || dbPath?.startsWith("file:")) return null;
+    const accounts = new Map();
+    for (const entry of entries) {
+      const { username, scrypt: credential } = entry ?? {};
+      if (typeof username !== "string" || typeof credential !== "string" ||
+          !/^[a-zA-Z0-9_.-]{1,64}$/.test(username) ||
+          !/^[a-f0-9]{32}:[a-f0-9]{128}$/.test(credential)) return null;
+      const key = username.toLowerCase();
+      if (accounts.has(key)) return null;
+      const [salt, expected] = credential.split(":").map((part) => Buffer.from(part, "hex"));
+      accounts.set(key, { salt, expected, user: { id: "local:" + key, username } });
+    }
+    return { origin: url.origin, secure: !local, accounts, dbPath };
+  } catch {
+    return null;
+  }
+}
+
+// Persist registered identities, session hashes and throttle counters when configured.
+export function createAuthRouter(config, { now = Date.now, maxAttempts = 5, onSessionsChanged = () => {} } = {}) {
+  const router = express.Router();
+  const store = config && openAuthStore(config.dbPath ?? undefined);
+  const dummy = { salt: randomBytes(16), expected: randomBytes(64) };
+  const duration = 8 * 60 * 60 * 1000;
+  const retryWindow = 60 * 1000;
+  const COOKIE = cookieName(config?.secure ?? true);
+  const cookieOptions = { httpOnly: true, path: "/", secure: config?.secure ?? true, sameSite: "strict" };
+  let runningVerifications = 0;
+
+  router.use((req, res, next) => {
+    res.set("Cache-Control", "no-store").vary("Origin");
+    if (!config) return res.status(503).json({ error: "AUTH_DISABLED" });
+    const origin = req.get("origin");
+    if ((origin && origin !== config.origin) ||
+        (req.method !== "GET" && origin !== config.origin)) {
+      return res.status(403).json({ error: "ORIGIN_NOT_ALLOWED" });
+    }
+    if (origin === config.origin) {
+      res.set({
+        "Access-Control-Allow-Origin": config.origin,
+        "Access-Control-Allow-Credentials": "true",
+        "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+      });
+    }
+    if (req.method === "OPTIONS") return res.sendStatus(204);
+    return next();
+  });
+
+  const identity = (user) => user ? { authenticated: true, user } : { authenticated: false };
+
+  function consumeSession(req, remove = false) {
+    const token = readToken(req.headers.cookie, COOKIE);
+    if (!token) return null;
+    const id = hash(token);
+    if (remove) { store.revoke(id); onSessionsChanged(); return null; }
+    return store.session(id, now());
+  }
+
+  router.sessionUser = (req) => config ? consumeSession(req) : null;
+  router.close = () => store?.close();
+
+  function startSession(req, res, user, status = 200, verification) {
+    const time = now();
+    consumeSession(req, true);
+    const token = randomBytes(32).toString("hex");
+    if (!store.addSession(hash(token), user, time + duration, time, verification)) {
+      return res.status(503).json({ error: "AUTH_UNAVAILABLE" });
+    }
+    return res.status(status).cookie(COOKIE, token, { ...cookieOptions, maxAge: duration }).json(identity(user));
+  }
+
+  router.get("/session", (req, res) => {
+    res.json(identity(consumeSession(req)));
+  });
+
+  const handleAsync = (fn) => (req, res, next) => Promise.resolve(fn(req,res)).catch(next);
+  const parseCredentials = express.json({ limit: "2kb", strict: true });
+  function throttle(req, res, next) {
+    const key = hash(req.ip || req.socket.remoteAddress || "unknown");
+    if (runningVerifications >= 4 || !store.attempt(key, now(), retryWindow, maxAttempts)) {
+      return res.set("Retry-After", "60").status(429).json({ error: "TRY_AGAIN_LATER" });
+    }
+    return next();
+  }
+
+  router.post("/login", throttle, parseCredentials, handleAsync(async (req, res) => {
+    const { username, password } = req.body ?? {};
+    if (typeof username !== "string" || typeof password !== "string" ||
+        username.length > 64 || password.length < 1 || password.length > 256) {
+      return res.status(401).json({ error: "INVALID_CREDENTIALS" });
+    }
+    runningVerifications++;
+    let valid;
+    const key = username.toLowerCase();
+    const registered = store.account(key);
+    const account = registered ?? config.accounts.get(key);
+    const verification = account ?? dummy;
+    try {
+      const actual = await derive(password, verification.salt, 64);
+      valid = timingSafeEqual(actual, verification.expected) && Boolean(account);
+    } catch {
+      return res.status(503).json({ error: "AUTH_UNAVAILABLE" });
+    } finally {
+      runningVerifications--;
+    }
+    if (!valid) return res.status(401).json({ error: "INVALID_CREDENTIALS" });
+    return startSession(req, res, account.user, 200, registered && { key, expected: registered.expected });
+  }));
+
+  router.post("/signup", (req, res, next) => {
+    if (!config.dbPath) return res.status(503).json({ error: "SIGNUP_UNAVAILABLE" });
+    return next();
+  }, throttle, parseCredentials, handleAsync(async (req, res) => {
+    const { username, password } = req.body ?? {};
+    if (typeof username !== "string" || !usernamePattern.test(username) ||
+        typeof password !== "string" || password.length < 12 || password.length > 256) {
+      return res.status(400).json({ error: "INVALID_SIGNUP" });
+    }
+    const key = username.toLowerCase();
+    const salt = randomBytes(16);
+    runningVerifications++;
+    let expected;
+    try {
+      expected = await derive(password, salt, 64);
+    } catch {
+      return res.status(503).json({ error: "AUTH_UNAVAILABLE" });
+    } finally {
+      runningVerifications--;
+    }
+    const user = config.accounts.has(key) ? null : store.signup(key, username, salt, expected);
+    if (!user) return res.status(409).json({ error: "USERNAME_UNAVAILABLE" });
+    return startSession(req, res, user, 201, { key, expected });
+  }));
+
+  const invalidAuth = (res) => res.status(401).json({ error: "INVALID_CREDENTIALS" });
+  function recoverableAccount(req) {
+    const user = consumeSession(req);
+    if (!user) return null;
+    const key = user.username.toLowerCase();
+    const account = store.account(key);
+    return account?.user.id === user.id ? { key, account, user } : null;
+  }
+
+  router.get("/recovery-codes", (req, res) => {
+    const owner = recoverableAccount(req);
+    if (!owner) return invalidAuth(res);
+    return res.json({ remaining: store.remainingRecoveryCodes(owner.user.id) });
+  });
+
+  router.post("/recovery-codes", throttle, parseCredentials, handleAsync(async (req, res) => {
+    const owner = recoverableAccount(req);
+    const { password } = req.body ?? {};
+    if (!owner || typeof password !== "string" || password.length < 1 || password.length > 256) {
+      return invalidAuth(res);
+    }
+    runningVerifications++;
+    let derived;
+    try {
+      derived = await derive(password, owner.account.salt, 64);
+    } finally {
+      runningVerifications--;
+    }
+    if (!timingSafeEqual(derived, owner.account.expected)) return invalidAuth(res);
+    const rawCodes = Array.from({length:8}, () => randomBytes(16).toString("hex").toUpperCase());
+    const sessionKey = hash(readToken(req.headers.cookie, COOKIE));
+    if (!store.replaceRecoveryCodes(owner.key,owner.user.id,owner.account.expected,sessionKey,now(),rawCodes.map(recoveryDigest))) {
+      return invalidAuth(res);
+    }
+    return res.status(201).json({ codes: rawCodes.map((code) => code.match(/.{8}/g).join("-")) });
+  }));
+
+  router.post("/recover", throttle, parseCredentials, handleAsync(async (req, res) => {
+    if (!config.dbPath) return res.status(503).json({error:"RECOVERY_UNAVAILABLE"});
+    const { username, code, newPassword } = req.body ?? {};
+    if (typeof username !== "string" || !usernamePattern.test(username) ||
+        typeof code !== "string" || !/^(?:[A-Fa-f0-9]{32}|[A-Fa-f0-9]{8}(?:-[A-Fa-f0-9]{8}){3})$/.test(code) ||
+        typeof newPassword !== "string" || newPassword.length < 12 || newPassword.length > 256) {
+      return invalidAuth(res);
+    }
+    const normalized = code.replaceAll("-", "").toUpperCase();
+    const salt = randomBytes(16);
+    runningVerifications++;
+    let expected;
+    try {
+      expected = await derive(newPassword, salt, 64);
+    } finally {
+      runningVerifications--;
+    }
+    if (!store.resetWithRecoveryCode(username.toLowerCase(), recoveryDigest(normalized), salt, expected)) {
+      return invalidAuth(res);
+    }
+    onSessionsChanged();
+    return res.clearCookie(COOKIE, cookieOptions).sendStatus(204);
+  }));
+
+  router.post("/logout", (req, res) => {
+    consumeSession(req, true);
+    res.clearCookie(COOKIE, cookieOptions).sendStatus(204);
+  });
+
+  router.use((error, req, res, next) => {
+    if (error.type === "entity.too.large") return res.status(413).json({ error: "BODY_TOO_LARGE" });
+    if (error.type === "entity.parse.failed") return res.status(400).json({ error: "INVALID_JSON" });
+    if (res.headersSent) return next(error);
+    return res.status(503).json({ error: "AUTH_UNAVAILABLE" });
+  });
+
+  return router;
+}

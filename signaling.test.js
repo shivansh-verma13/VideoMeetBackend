@@ -2,14 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { registerCallSignaling } from "./signaling.js";
 
-function fixture() {
+function fixture(config) {
   const sockets = new Map();
   let connect;
   registerCallSignaling({
     sockets: { sockets },
     on: (_, handler) => { connect = handler; },
     to: (id) => ({ emit: (...event) => sockets.get(id)?.events.push(event) }),
-  });
+  }, config);
   const make = (id) => {
     const handlers = new Map();
     const events = [];
@@ -63,4 +63,14 @@ test("unrelated clients cannot modify a call; participant disconnect releases th
   assert.equal(a.count("callended"), 1);
   const reconnected = make("b-new");
   assert.equal(offer(reconnected, a, "two"), true);
+});
+
+test("an unanswered call expires and both clients can dial again", async () => {
+  const { a, b } = fixture({ offerTimeoutMs: 15 });
+  assert.equal(offer(a, b, "unanswered"), true);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(a.count("callended"), 1);
+  assert.equal(b.count("callended"), 1);
+  assert.equal(offer(b, a, "new-call"), true);
+  b.send("endcall", { callId: "new-call" });
 });

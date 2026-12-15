@@ -1,30 +1,11 @@
-import express from "express";
-import { Server } from "socket.io";
-import { createServer } from "http";
-import cors from "cors";
-import { registerCallSignaling } from "./signaling.js";
+import { createVideoMeetServer, readVideoMeetConfig } from "./server.js";
 
-const app = express();
-const server = createServer(app);
-
-const io = new Server(server, {
-  cors: {
-    origin: "*",
-    credentials: true,
-    methods: ["GET", "POST"],
-  },
-});
-
-app.use(cors());
-
-const PORT = process.env.PORT || 5000;
-
-app.get("/", (req, res) => {
-  res.send("Server is running.");
-});
-
-registerCallSignaling(io);
-
-server.listen(PORT, () => {
-  console.log(`Server listening on port ${PORT}`);
-});
+const config = readVideoMeetConfig();
+const port = Number(process.env.PORT || 5000);
+const host = process.env.HOST || (config.auth && !config.auth.secure ? "127.0.0.1" : "0.0.0.0");
+if (config.auth && !config.auth.secure && !["127.0.0.1", "::1", "localhost"].includes(host)) {
+  throw new Error("Insecure test mode can only bind to loopback.");
+}
+const runtime = createVideoMeetServer(config);
+runtime.server.listen(port, host, () => console.log(`VideoMeet listening on ${host}:${port}`));
+for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => runtime.close());
