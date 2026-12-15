@@ -18,7 +18,7 @@ export function readVideoMeetConfig(env = process.env) {
 }
 
 export function createVideoMeetServer({ auth = null, uiDir = null } = {}, {
-  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget,
+  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal,
 } = {}) {
   const root = uiDir === null ? null : realpathSync(uiDir);
   if (root && !statSync(join(root, "index.html")).isFile()) throw new Error("Expected a built VideoMeet UI.");
@@ -55,9 +55,13 @@ export function createVideoMeetServer({ auth = null, uiDir = null } = {}, {
     try { return await users.sessionUser(req); }
     catch { return null; }
   };
+  const canSignal = async (user) => {
+    try { return !!user && (!betaCanSignal || (await betaCanSignal(user.id)) === true); }
+    catch { return false; }
+  };
   const isEligible = async (socket) => {
-    return Boolean(socket.connected && socket.data.userId &&
-      (await sessionUser(socket.request))?.id === socket.data.userId && socket.connected);
+    const user = await sessionUser(socket.request);
+    return Boolean(socket.connected && socket.data.userId && user?.id === socket.data.userId && await canSignal(user));
   };
 
   app.get("/healthz", (_req, res) => res.json({ ok: true }));
@@ -66,13 +70,13 @@ export function createVideoMeetServer({ auth = null, uiDir = null } = {}, {
     if (auth && !sameOrigin(req)) return res.sendStatus(403);
     next();
   });
-  app.get("/videomeet/config", (_req, res) => res.json({ mode: auth ? "product" : "sample" }));
+  app.get("/videomeet/config", (_req, res) => res.json({ mode: auth ? "product" : "sample", ...(auth && relayBudget && betaCanSignal ? {relayMode:"invite-beta"} : {}) }));
   if (auth && relayBudget) {
     app.post("/videomeet/relay", async (req, res) => {
       if (!sameOrigin(req, true)) return res.sendStatus(403);
       const result = await relayBudget(await sessionUser(req));
       if (result.status !== 200) return res.status(result.status).json({code: result.code});
-      return res.json({relayConfig: result.config, expiresAt: result.expiresAt});
+      return res.json({relayConfig: result.config, expiresAt: result.expiresAt, ...(result.readyAt ? {readyAt:result.readyAt} : {})});
     });
   }
   app.use("/auth", users);
@@ -89,12 +93,12 @@ export function createVideoMeetServer({ auth = null, uiDir = null } = {}, {
   // Same-origin browser polling GET may omit Origin. POST and upgrades must include it.
   io.engine.use(async (req, _res, next) => {
     const strict = req.method !== "GET" || Boolean(req.headers.upgrade);
-    if (!sameOrigin(req, strict) || !await sessionUser(req)) return next(Error("Admission required"));
+    if (!sameOrigin(req, strict) || !await canSignal(await sessionUser(req))) return next(Error("Admission required"));
     return next();
   });
   io.use(async (socket, next) => {
     const user = await sessionUser(socket.request);
-    if (!user) return next(Error("Admission required"));
+    if (!await canSignal(user)) return next(Error("Admission required"));
     socket.data.userId = user.id;
     return next();
   });

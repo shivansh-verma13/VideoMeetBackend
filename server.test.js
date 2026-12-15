@@ -185,3 +185,24 @@ test("disabling the beta relay route leaves signed-in entry working", async t =>
   const session = await auth("session",{cookie,method:"GET"});
   assert.equal((await session.json()).user.username, "rollback-fixture");
 });
+
+test("invite beta config discloses mode, not credentials, and gates signaling", async t => {
+  const {origin,signup,auth,client}=await testServer(t,{
+    betaCanSignal: async id => id === allowedID,
+    relayBudget: async user => user?.id === allowedID
+      ? {status:200,config:{iceTransportPolicy:"relay",iceServers:[]},expiresAt:123456,readyAt:120}
+      : {status:403,code:"invite_required"},
+  });
+  let allowedID;
+  assert.deepEqual(await (await fetch(origin+"/videomeet/config")).json(),{mode:"product",relayMode:"invite-beta"});
+  const allowed=await signup("beta-allowed");
+  allowedID=(await (await auth("session",{cookie:allowed,method:"GET"})).json()).user.id;
+  assert.ok(allowedID);
+  const stranger=client(await signup("beta-uninvited"),{transports:["websocket"]});
+  const denied=next(stranger,"connect_error");
+  stranger.connect();
+  await denied;
+  await open(client(allowed));
+  const out=await fetch(origin+"/videomeet/relay",{method:"POST",headers:{Origin:origin,Cookie:allowed}});
+  assert.equal((await out.json()).readyAt,120);
+});

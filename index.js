@@ -16,6 +16,16 @@ if (config.auth?.mongoUri) {
     process.exit(1);
   }
 }
-const runtime = createVideoMeetServer(config, { authStore });
+let beta;
+try {
+  const {configureInviteBeta} = await import("./beta-runtime.js");
+  beta = await configureInviteBeta({env:process.env,config,authStore});
+} catch (error) {
+  // The provider key must never appear in startup output.
+  console.error("VideoMeet beta configuration is invalid; keep the beta disabled and verify private settings.");
+  await authStore?.close();
+  process.exit(1);
+}
+const runtime = createVideoMeetServer(config, { authStore, ...beta });
 runtime.server.listen(port, host, () => console.log(`VideoMeet listening on ${host}:${port}`));
 for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => runtime.close());

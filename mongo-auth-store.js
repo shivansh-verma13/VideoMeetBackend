@@ -40,6 +40,10 @@ export async function openMongoAuthStore(uri) {
     const sessionFilter = (key, now) => ({ _id: key, expires: { $gt: new Date(now) } });
 
     return {
+      async openBetaLedger(id) {
+        const { openRelayLedger } = await import("./relay-ledger.js");
+        return openRelayLedger(db.collection("beta_relay_budget"), id);
+      },
       async account(key) {
         const row = await accounts.findOne({ _id: key });
         return row && { user: { id: row.id, username: row.username }, salt: row.salt, expected: row.expected };

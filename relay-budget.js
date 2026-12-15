@@ -16,6 +16,10 @@ export function createRelayBudget({
   }
   const active = new Map();
   let busy = false;
+  const deliver = ({config, expiresAt}) => {
+    const { readyAt, ...iceConfig } = config;
+    return {status:200, config:iceConfig, expiresAt, ...(readyAt ? {readyAt} : {})};
+  };
   const fail = (status, code) => ({status, code});
   return async (user) => {
     if (!user?.id) return fail(401, "sign_in_required");
@@ -30,7 +34,7 @@ export function createRelayBudget({
       if (prior) {
         if (!prior.config) return fail(503, "relay_unavailable");
         if (prior.expiresAt - current < ttlMs / 2) return fail(429, "wait_for_relay_refresh");
-        return {status: 200, config: prior.config, expiresAt: prior.expiresAt};
+        return deliver(prior);
       }
       if (!ledger && active.size >= maxActive) return fail(429, "beta_at_capacity");
       const usage = await readUsage();
@@ -53,7 +57,7 @@ export function createRelayBudget({
       if (config?.iceTransportPolicy !== "relay" || !Array.isArray(config.iceServers)
           || !config.iceServers.length) return fail(503, "relay_unavailable");
       entry.config = config;
-      return {status: 200, config, expiresAt: entry.expiresAt};
+      return deliver(entry);
     } catch {
       return fail(503, "relay_unavailable");
     } finally {
