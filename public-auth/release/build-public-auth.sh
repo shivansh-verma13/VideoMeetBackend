@@ -3,8 +3,8 @@ set -euo pipefail
 export LC_ALL=C
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 frontend_url="https://github.com/shivansh-verma13/Video-Meet.git"
-approved_commit="7fb2e264c59544762e82e370b3bcd2c932325004"
-approved_tree="4758540851165d819354946e6de6f7aa7354ed3a"
+approved_commit="600649ce99c181a7d5db0d71477b10f8eb677dc0"
+approved_tree="bfab765c2b341dc18571ff69ebb9820ed9237782"
 [[ $# -eq 0 ]] || { printf '%s\n' 'Unexpected build argument.' >&2; exit 2; }
 pin="${VIDEOMEET_PUBLIC_UI_SHA:-}"
 if [[ ! "$pin" =~ ^[0-9a-f]{40}$ || "$pin" != "$approved_commit" ]]; then
