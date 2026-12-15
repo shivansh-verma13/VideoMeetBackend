@@ -25,10 +25,12 @@ export function authConfig(env = process.env) {
     const list = env.VIDEOMEET_AUTH_ACCOUNTS_JSON;
     if (list?.length > 50000) return null;
     const dbPath = env.VIDEOMEET_AUTH_DB_PATH || null;
+    const mongoUri = env.VIDEOMEET_STAGING_MONGODB_URI || null;
+    if (mongoUri && (dbPath || !mongoUri.startsWith("mongodb+srv://") || url.origin !== "https://videomeet-private-call-test.onrender.com")) return null;
     const legacy = env.VIDEOMEET_AUTH_USERNAME || env.VIDEOMEET_AUTH_SCRYPT;
     const entries = list ? JSON.parse(list) : legacy ?
       [{ username: env.VIDEOMEET_AUTH_USERNAME, scrypt: env.VIDEOMEET_AUTH_SCRYPT }] : [];
-    if (!Array.isArray(entries) || (!dbPath && !entries.length) || entries.length > 100 ||
+    if (!Array.isArray(entries) || (!dbPath && !mongoUri && !entries.length) || entries.length > 100 || (mongoUri && entries.length) ||
         dbPath === ":memory:" || dbPath?.startsWith("file:")) return null;
     const accounts = new Map();
     for (const entry of entries) {
@@ -41,16 +43,20 @@ export function authConfig(env = process.env) {
       const [salt, expected] = credential.split(":").map((part) => Buffer.from(part, "hex"));
       accounts.set(key, { salt, expected, user: { id: "local:" + key, username } });
     }
-    return { origin: url.origin, secure: !local, accounts, dbPath };
+    return { origin: url.origin, secure: !local, accounts, dbPath, mongoUri };
   } catch {
     return null;
   }
 }
 
+const handleAsync = (fn) => (req, res, next) => Promise.resolve().then(() => fn(req,res,next)).catch(next);
+
 // Persist registered identities, session hashes and throttle counters when configured.
-export function createAuthRouter(config, { now = Date.now, maxAttempts = 5, onSessionsChanged = () => {} } = {}) {
+export function createAuthRouter(config, { now = Date.now, maxAttempts = 5, onSessionsChanged = () => {}, store: externalStore } = {}) {
   const router = express.Router();
-  const store = config && openAuthStore(config.dbPath ?? undefined);
+  if (config?.mongoUri && !externalStore) throw new Error("Staging authentication storage was not initialized.");
+  const store = config && (externalStore ?? openAuthStore(config.dbPath ?? undefined));
+  const persistent = config?.dbPath || config?.mongoUri || externalStore;
   const dummy = { salt: randomBytes(16), expected: randomBytes(64) };
   const duration = 8 * 60 * 60 * 1000;
   const retryWindow = 60 * 1000;
@@ -80,40 +86,39 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5, onSe
 
   const identity = (user) => user ? { authenticated: true, user } : { authenticated: false };
 
-  function consumeSession(req, remove = false) {
+  async function consumeSession(req, remove = false) {
     const token = readToken(req.headers.cookie, COOKIE);
     if (!token) return null;
     const id = hash(token);
-    if (remove) { store.revoke(id); onSessionsChanged(); return null; }
+    if (remove) { await store.revoke(id); await onSessionsChanged(); return null; }
     return store.session(id, now());
   }
 
   router.sessionUser = (req) => config ? consumeSession(req) : null;
   router.close = () => store?.close();
 
-  function startSession(req, res, user, status = 200, verification) {
+  async function startSession(req, res, user, status = 200, verification) {
     const time = now();
-    consumeSession(req, true);
+    await consumeSession(req, true);
     const token = randomBytes(32).toString("hex");
-    if (!store.addSession(hash(token), user, time + duration, time, verification)) {
+    if (!await store.addSession(hash(token), user, time + duration, time, verification)) {
       return res.status(503).json({ error: "AUTH_UNAVAILABLE" });
     }
     return res.status(status).cookie(COOKIE, token, { ...cookieOptions, maxAge: duration }).json(identity(user));
   }
 
-  router.get("/session", (req, res) => {
-    res.json(identity(consumeSession(req)));
-  });
+  router.get("/session", handleAsync(async (req, res) => {
+    res.json(identity(await consumeSession(req)));
+  }));
 
-  const handleAsync = (fn) => (req, res, next) => Promise.resolve(fn(req,res)).catch(next);
   const parseCredentials = express.json({ limit: "2kb", strict: true });
-  function throttle(req, res, next) {
+  const throttle = handleAsync(async (req, res, next) => {
     const key = hash(req.ip || req.socket.remoteAddress || "unknown");
-    if (runningVerifications >= 4 || !store.attempt(key, now(), retryWindow, maxAttempts)) {
+    if (!await store.attempt(key, now(), retryWindow, maxAttempts) || runningVerifications >= 4) {
       return res.set("Retry-After", "60").status(429).json({ error: "TRY_AGAIN_LATER" });
     }
     return next();
-  }
+  });
 
   router.post("/login", throttle, parseCredentials, handleAsync(async (req, res) => {
     const { username, password } = req.body ?? {};
@@ -124,10 +129,11 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5, onSe
     runningVerifications++;
     let valid;
     const key = username.toLowerCase();
-    const registered = store.account(key);
-    const account = registered ?? config.accounts.get(key);
-    const verification = account ?? dummy;
+    let registered, account;
     try {
+      registered = await store.account(key);
+      account = registered ?? config.accounts.get(key);
+      const verification = account ?? dummy;
       const actual = await derive(password, verification.salt, 64);
       valid = timingSafeEqual(actual, verification.expected) && Boolean(account);
     } catch {
@@ -140,7 +146,7 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5, onSe
   }));
 
   router.post("/signup", (req, res, next) => {
-    if (!config.dbPath) return res.status(503).json({ error: "SIGNUP_UNAVAILABLE" });
+    if (!persistent) return res.status(503).json({ error: "SIGNUP_UNAVAILABLE" });
     return next();
   }, throttle, parseCredentials, handleAsync(async (req, res) => {
     const { username, password } = req.body ?? {};
@@ -159,28 +165,28 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5, onSe
     } finally {
       runningVerifications--;
     }
-    const user = config.accounts.has(key) ? null : store.signup(key, username, salt, expected);
+    const user = config.accounts.has(key) ? null : await store.signup(key, username, salt, expected);
     if (!user) return res.status(409).json({ error: "USERNAME_UNAVAILABLE" });
     return startSession(req, res, user, 201, { key, expected });
   }));
 
   const invalidAuth = (res) => res.status(401).json({ error: "INVALID_CREDENTIALS" });
-  function recoverableAccount(req) {
-    const user = consumeSession(req);
+  async function recoverableAccount(req) {
+    const user = await consumeSession(req);
     if (!user) return null;
     const key = user.username.toLowerCase();
-    const account = store.account(key);
+    const account = await store.account(key);
     return account?.user.id === user.id ? { key, account, user } : null;
   }
 
-  router.get("/recovery-codes", (req, res) => {
-    const owner = recoverableAccount(req);
+  router.get("/recovery-codes", handleAsync(async (req, res) => {
+    const owner = await recoverableAccount(req);
     if (!owner) return invalidAuth(res);
-    return res.json({ remaining: store.remainingRecoveryCodes(owner.user.id) });
-  });
+    return res.json({ remaining: await store.remainingRecoveryCodes(owner.user.id) });
+  }));
 
   router.post("/recovery-codes", throttle, parseCredentials, handleAsync(async (req, res) => {
-    const owner = recoverableAccount(req);
+    const owner = await recoverableAccount(req);
     const { password } = req.body ?? {};
     if (!owner || typeof password !== "string" || password.length < 1 || password.length > 256) {
       return invalidAuth(res);
@@ -195,14 +201,14 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5, onSe
     if (!timingSafeEqual(derived, owner.account.expected)) return invalidAuth(res);
     const rawCodes = Array.from({length:8}, () => randomBytes(16).toString("hex").toUpperCase());
     const sessionKey = hash(readToken(req.headers.cookie, COOKIE));
-    if (!store.replaceRecoveryCodes(owner.key,owner.user.id,owner.account.expected,sessionKey,now(),rawCodes.map(recoveryDigest))) {
+    if (!await store.replaceRecoveryCodes(owner.key,owner.user.id,owner.account.expected,sessionKey,now(),rawCodes.map(recoveryDigest))) {
       return invalidAuth(res);
     }
     return res.status(201).json({ codes: rawCodes.map((code) => code.match(/.{8}/g).join("-")) });
   }));
 
   router.post("/recover", throttle, parseCredentials, handleAsync(async (req, res) => {
-    if (!config.dbPath) return res.status(503).json({error:"RECOVERY_UNAVAILABLE"});
+    if (!persistent) return res.status(503).json({error:"RECOVERY_UNAVAILABLE"});
     const { username, code, newPassword } = req.body ?? {};
     if (typeof username !== "string" || !usernamePattern.test(username) ||
         typeof code !== "string" || !/^(?:[A-Fa-f0-9]{32}|[A-Fa-f0-9]{8}(?:-[A-Fa-f0-9]{8}){3})$/.test(code) ||
@@ -218,17 +224,17 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5, onSe
     } finally {
       runningVerifications--;
     }
-    if (!store.resetWithRecoveryCode(username.toLowerCase(), recoveryDigest(normalized), salt, expected)) {
+    if (!await store.resetWithRecoveryCode(username.toLowerCase(), recoveryDigest(normalized), salt, expected)) {
       return invalidAuth(res);
     }
-    onSessionsChanged();
+    await onSessionsChanged();
     return res.clearCookie(COOKIE, cookieOptions).sendStatus(204);
   }));
 
-  router.post("/logout", (req, res) => {
-    consumeSession(req, true);
+  router.post("/logout", handleAsync(async (req, res) => {
+    await consumeSession(req, true);
     res.clearCookie(COOKIE, cookieOptions).sendStatus(204);
-  });
+  }));
 
   router.use((error, req, res, next) => {
     if (error.type === "entity.too.large") return res.status(413).json({ error: "BODY_TOO_LARGE" });

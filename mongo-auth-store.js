@@ -1,0 +1,119 @@
+import { MongoClient } from "mongodb";
+import { randomUUID } from "node:crypto";
+
+// Deliberately fixed: this workstream must never select a Notes or production DB.
+export const DATABASE_NAME = "videomeet_staging";
+
+export async function openMongoAuthStore(uri) {
+  const hosted = uri.startsWith("mongodb+srv://");
+  if (hosted) {
+    const endpoint = new URL(uri);
+    if (!endpoint.hostname.endsWith(".mongodb.net") ||
+        [...endpoint.searchParams.keys()].some((key) =>
+          !["appname","retrywrites","w","authsource"].includes(key.toLowerCase()))) {
+      throw new Error("Expected a standard Atlas SRV connection string.");
+    }
+  }
+  const client = new MongoClient(uri, {
+    ...(hosted && { tls: true }),
+    serverSelectionTimeoutMS: 5000, waitQueueTimeoutMS: 3000,
+    socketTimeoutMS: 5000, maxPoolSize: 12, promoteBuffers: true,
+  });
+  try {
+    await client.connect();
+    const db = client.db(DATABASE_NAME);
+    const accounts = db.collection("accounts");
+    const sessions = db.collection("sessions");
+    const attempts = db.collection("attempts");
+    const guards = db.collection("auth_guards");
+    await accounts.createIndex({ id: 1 }, { unique: true });
+    await sessions.createIndex({ expires: 1 }, { expireAfterSeconds: 0 });
+    await sessions.createIndex({ id: 1 });
+    await attempts.createIndex({ until: 1 }, { expireAfterSeconds: 0 });
+    for (const _id of ["attempts", "sessions"]) {
+      await guards.updateOne({ _id }, { $setOnInsert: { revision: 0 } }, { upsert: true });
+    }
+
+    const transaction = (fn) => client.withSession((session) =>
+      session.withTransaction(() => fn({ session }), { timeoutMS: 7000 }));
+    const lock = (name, opts) => guards.updateOne({ _id: name }, { $inc: { revision: 1 } }, opts);
+    const sessionFilter = (key, now) => ({ _id: key, expires: { $gt: new Date(now) } });
+
+    return {
+      async account(key) {
+        const row = await accounts.findOne({ _id: key });
+        return row && { user: { id: row.id, username: row.username }, salt: row.salt, expected: row.expected };
+      },
+      async signup(key, username, salt, expected) {
+        const id = randomUUID();
+        const claimed = await accounts.updateOne({ _id: key },
+          { $setOnInsert: { id, username, salt, expected, recovery: [], version: 0 } }, { upsert: true });
+        return claimed.upsertedCount ? { id, username } : null;
+      },
+      attempt(key, now, window, limit) {
+        return transaction(async (opts) => {
+          await lock("attempts", opts);
+          const time = new Date(now);
+          const previous = await attempts.findOne({ _id: key, until: { $gt: time } }, opts);
+          if (previous) {
+            if (previous.count >= limit) return false;
+            await attempts.updateOne({ _id: key }, { $inc: { count: 1 } }, opts);
+            return true;
+          }
+          if (await attempts.countDocuments({ until: { $gt: time } }, { ...opts, limit: 10000 }) >= 10000) return false;
+          await attempts.updateOne({ _id: key },
+            { $set: { until: new Date(now + window), count: 1 } }, { ...opts, upsert: true });
+          return true;
+        });
+      },
+      async session(key, now) {
+        const row = await sessions.findOne(sessionFilter(key, now));
+        return row && { id: row.id, username: row.username };
+      },
+      addSession(key, user, expires, now, verification) {
+        return transaction(async (opts) => {
+          await lock("sessions", opts);
+          if (verification) {
+            // Serialize with a concurrent password reset for this account.
+            const touched = await accounts.updateOne(
+              { _id: verification.key, id: user.id, expected: verification.expected },
+              { $inc: { version: 1 } }, opts);
+            if (!touched.matchedCount) return false;
+          }
+          if (await sessions.countDocuments({ expires: { $gt: new Date(now) } }, { ...opts, limit: 1000 }) >= 1000) return false;
+          await sessions.insertOne({ _id: key, id: user.id, username: user.username, expires: new Date(expires) }, opts);
+          return true;
+        });
+      },
+      replaceRecoveryCodes(key, userId, oldHash, tokenKey, time, digests) {
+        return transaction(async (opts) => {
+          // A real write to the session conflicts with concurrent logout.
+          const touched = await sessions.updateOne({ ...sessionFilter(tokenKey, time), id: userId },
+            { $inc: { recoveryWrites: 1 } }, opts);
+          if (!touched.matchedCount) return false;
+          const updated = await accounts.updateOne({ _id: key, id: userId, expected: oldHash },
+            { $set: { recovery: digests } }, opts);
+          return Boolean(updated.matchedCount);
+        });
+      },
+      async remainingRecoveryCodes(userId) {
+        const row = await accounts.findOne({ id: userId }, { projection: { recovery: 1 } });
+        return row?.recovery.length ?? 0;
+      },
+      resetWithRecoveryCode(key, digest, salt, expected) {
+        return transaction(async (opts) => {
+          const updated = await accounts.findOneAndUpdate({ _id: key, recovery: digest },
+            { $set: { salt, expected, recovery: [] } }, opts);
+          if (!updated) return false;
+          await sessions.deleteMany({ id: updated.id }, opts);
+          return true;
+        });
+      },
+      revoke: (key) => sessions.deleteOne({ _id: key }),
+      close: () => client.close(),
+    };
+  } catch (error) {
+    await client.close();
+    throw error;
+  }
+}

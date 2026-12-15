@@ -6,6 +6,16 @@ const host = process.env.HOST || (config.auth && !config.auth.secure ? "127.0.0.
 if (config.auth && !config.auth.secure && !["127.0.0.1", "::1", "localhost"].includes(host)) {
   throw new Error("Insecure test mode can only bind to loopback.");
 }
-const runtime = createVideoMeetServer(config);
+let authStore;
+if (config.auth?.mongoUri) {
+  try {
+    const { openMongoAuthStore } = await import("./mongo-auth-store.js");
+    authStore = await openMongoAuthStore(config.auth.mongoUri);
+  } catch {
+    console.error("VideoMeet staging authentication database is unavailable.");
+    process.exit(1);
+  }
+}
+const runtime = createVideoMeetServer(config, { authStore });
 runtime.server.listen(port, host, () => console.log(`VideoMeet listening on ${host}:${port}`));
 for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => runtime.close());

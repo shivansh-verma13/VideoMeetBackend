@@ -16,13 +16,14 @@ export function registerCallSignaling(io, { isEligible = () => true, offerTimeou
     socket.on("disconnect", () => end(socket, bySocket.get(socket.id)?.id));
     socket.on("endcall", (data) => end(socket, data?.callId));
 
-    socket.on("calluser", (data, ack) => {
+    socket.on("calluser", async (data, ack) => {
       const { userToCall, signalData, name, callId } = data ?? {};
       const reply = typeof ack === "function" ? ack : () => {};
       const recipient = typeof userToCall === "string" && io.sockets.sockets.get(userToCall);
       if (typeof callId !== "string" || callId.length < 1 || callId.length > 100 ||
           typeof userToCall !== "string" || userToCall === socket.id ||
-          !signalData || !recipient || !isEligible(socket) || !isEligible(recipient) ||
+          !signalData || !recipient || !await isEligible(socket) || !await isEligible(recipient) ||
+          !socket.connected || !recipient.connected ||
           bySocket.has(socket.id) || bySocket.has(userToCall)) {
         reply({ ok: false });
         return;

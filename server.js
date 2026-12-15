@@ -8,8 +8,8 @@ import { registerCallSignaling } from "./signaling.js";
 
 export function readVideoMeetConfig(env = process.env) {
   const auth = authConfig(env);
-  if (env.VIDEOMEET_AUTH_ENABLED === "true" && (!auth || !auth.dbPath)) {
-    throw new Error("Product mode requires a valid VideoMeet origin and a persistent auth database path.");
+  if (env.VIDEOMEET_AUTH_ENABLED === "true" && (!auth || !(auth.dbPath || auth.mongoUri))) {
+    throw new Error("Product mode requires a valid VideoMeet origin and an explicit persistent auth database.");
   }
   if (auth && !auth.secure && env.VIDEOMEET_ALLOW_INSECURE_LOOPBACK !== "true") {
     throw new Error("Product mode requires HTTPS; opt in explicitly to a loopback-only test.");
@@ -18,7 +18,7 @@ export function readVideoMeetConfig(env = process.env) {
 }
 
 export function createVideoMeetServer({ auth = null, uiDir = null } = {}, {
-  now = Date.now, sessionSweepMs = 10_000,
+  now = Date.now, sessionSweepMs = 10_000, authStore,
 } = {}) {
   const root = uiDir === null ? null : realpathSync(uiDir);
   if (root && !statSync(join(root, "index.html")).isFile()) throw new Error("Expected a built VideoMeet UI.");
@@ -42,18 +42,22 @@ export function createVideoMeetServer({ auth = null, uiDir = null } = {}, {
     if (site && site !== "same-origin" && (strict || site !== "none")) return false;
     return origin === auth.origin || (!strict && origin == null);
   };
-  const recheckSockets = () => {
-    for (const socket of io.sockets.sockets.values()) {
-      if (!isEligible(socket)) socket.disconnect(true);
+  const recheckSockets = async () => {
+    const sockets = [...io.sockets.sockets.values()];
+    for (let start = 0; start < sockets.length; start += 12) {
+      await Promise.all(sockets.slice(start, start + 12).map(async (socket) => {
+        if (!await isEligible(socket)) socket.disconnect(true);
+      }));
     }
   };
-  const users = createAuthRouter(auth, { now, onSessionsChanged: recheckSockets });
-  const sessionUser = (req) => {
-    try { return users.sessionUser(req); }
+  const users = createAuthRouter(auth, { now, onSessionsChanged: recheckSockets, store: authStore });
+  const sessionUser = async (req) => {
+    try { return await users.sessionUser(req); }
     catch { return null; }
   };
-  const isEligible = (socket) => {
-    return Boolean(socket.data.userId && sessionUser(socket.request)?.id === socket.data.userId);
+  const isEligible = async (socket) => {
+    return Boolean(socket.connected && socket.data.userId &&
+      (await sessionUser(socket.request))?.id === socket.data.userId && socket.connected);
   };
 
   app.get("/healthz", (_req, res) => res.json({ ok: true }));
@@ -75,24 +79,33 @@ export function createVideoMeetServer({ auth = null, uiDir = null } = {}, {
 
   // Engine.IO middleware checks both initial handshakes and subsequent polling/upgrade.
   // Same-origin browser polling GET may omit Origin. POST and upgrades must include it.
-  io.engine.use((req, _res, next) => {
+  io.engine.use(async (req, _res, next) => {
     const strict = req.method !== "GET" || Boolean(req.headers.upgrade);
-    if (!sameOrigin(req, strict) || !sessionUser(req)) return next(Error("Admission required"));
+    if (!sameOrigin(req, strict) || !await sessionUser(req)) return next(Error("Admission required"));
     return next();
   });
-  io.use((socket, next) => {
-    const user = sessionUser(socket.request);
+  io.use(async (socket, next) => {
+    const user = await sessionUser(socket.request);
     if (!user) return next(Error("Admission required"));
     socket.data.userId = user.id;
     return next();
   });
-  io.on("connection", (socket) => socket.use((_packet, next) => {
-    if (isEligible(socket)) return next();
+  io.on("connection", (socket) => socket.use(async (_packet, next) => {
+    if (await isEligible(socket)) return next();
     socket.disconnect(true);
   }));
   registerCallSignaling(io, { isEligible });
-  const sweep = setInterval(recheckSockets, sessionSweepMs);
+  let sweeping = false;
+  const sweep = setInterval(async () => {
+    if (sweeping) return;
+    sweeping = true;
+    try { await recheckSockets(); } finally { sweeping = false; }
+  }, sessionSweepMs);
   sweep.unref();
-  server.once("close", () => { clearInterval(sweep); users.close(); });
-  return { app, server, io, close: () => io.close() };
+  let storeClosed = Promise.resolve();
+  server.once("close", () => {
+    clearInterval(sweep);
+    storeClosed = Promise.resolve(users.close());
+  });
+  return { app, server, io, async close() { await io.close(); await storeClosed; } };
 }
