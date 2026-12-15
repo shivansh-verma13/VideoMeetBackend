@@ -4,7 +4,15 @@ import { randomUUID } from "node:crypto";
 // Deliberately fixed: this workstream must never select a Notes or production DB.
 export const DATABASE_NAME = "videomeet_staging";
 
-export async function openMongoAuthStore(uri) {
+export const PUBLIC_DATABASE_NAME = "videomeet_public";
+
+export async function openMongoAuthStore(uri, {mode = "staging"} = {}) {
+  if (mode !== "staging" && mode !== "public") throw new Error("Invalid account storage role.");
+  const target = new URL(uri);
+  if (mode === "public" && (target.pathname !== "/videomeet_public" ||
+      (!uri.startsWith("mongodb+srv://") && target.hostname !== "127.0.0.1"))) {
+    throw new Error("A separate VideoMeet public database is required.");
+  }
   const hosted = uri.startsWith("mongodb+srv://");
   if (hosted) {
     const endpoint = new URL(uri);
@@ -21,7 +29,7 @@ export async function openMongoAuthStore(uri) {
   });
   try {
     await client.connect();
-    const db = client.db(DATABASE_NAME);
+    const db = client.db(mode === 'public' ? PUBLIC_DATABASE_NAME : DATABASE_NAME);
     const accounts = db.collection("accounts");
     const sessions = db.collection("sessions");
     const attempts = db.collection("attempts");
@@ -41,6 +49,7 @@ export async function openMongoAuthStore(uri) {
 
     return {
       async openBetaLedger(id) {
+        if (mode !== "staging") throw new Error("Public accounts cannot open the private relay ledger.");
         const { openRelayLedger } = await import("./relay-ledger.js");
         return openRelayLedger(db.collection("beta_relay_budget"), id);
       },
@@ -113,6 +122,19 @@ export async function openMongoAuthStore(uri) {
           return true;
         });
       },
+      ...(mode === "public" && { deleteAccount(key,userId,expected,sessionId,now) {
+        return transaction(async (opts) => {
+          await lock("sessions",opts);
+          const active = await sessions.updateOne({...sessionFilter(sessionId,now),id:userId},
+            {$inc:{deleteWrites:1}},opts);
+          // No write has occurred to account or sessions if active match failed.
+          if (!active.matchedCount) return false;
+          const removed = await accounts.deleteOne({_id:key,id:userId,expected},opts);
+          if (!removed.deletedCount) return false;
+          await sessions.deleteMany({id:userId},opts);
+          return true;
+        });
+      } }),
       revoke: (key) => sessions.deleteOne({ _id: key }),
       close: () => client.close(),
     };
