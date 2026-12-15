@@ -54,3 +54,33 @@ test('public signup opt-in defaults off; enabled signup has a durable global req
   const limited=await runtime(t,{signup:true,seed:true});
   assert.equal((await call(limited,'/auth/signup',{method:'POST',body:fake})).status,429);
 });
+
+test('public deletion endpoint requires password confirmation and the current signed-in session',async t=>{
+  // Real route, password hashing and session lookups; Mongo integration verifies the DB write.
+  const store=openAuthStore();
+  let deletes=0;
+  store.deleteAccount=async(key,ownerId,expected,sessionKey,time)=>{
+    assert.equal(key,fake.username);
+    assert.equal((await store.session(sessionKey,time)).id,ownerId);
+    assert.deepEqual(Buffer.from(expected),Buffer.from((await store.account(key)).expected));
+    deletes++;
+    await store.revoke(sessionKey);
+    return true;
+  };
+  const config=readVideoMeetConfig({VIDEOMEET_AUTH_ENABLED:'true',VIDEOMEET_AUTH_ORIGIN:origin,VIDEOMEET_PUBLIC_SIGNUP:'true',VIDEOMEET_PUBLIC_MONGODB_URI:'mongodb+srv://fiction:password@fake.mongodb.net/videomeet_public'});
+  const r=createVideoMeetServer(config,{authStore:store});r.server.listen(0,'127.0.0.1');
+  await once(r.server,'listening');
+  t.after(()=>r.close());
+  const signed=await call(r.server,'/auth/signup',{method:'POST',body:fake});
+  assert.equal(signed.status,201);
+  const cookie=signed.cookie.split(';')[0];
+  const endpoint='/auth/delete-account';
+  assert.equal((await call(r.server,endpoint,{method:'POST',body:{password:fake.password}})).status,401);
+  assert.equal((await call(r.server,endpoint,{method:'POST',cookie,body:{password:'wrong'}})).status,401);
+  assert.equal(deletes,0);
+  const removed=await call(r.server,endpoint,{method:'POST',cookie,body:{password:fake.password}});
+  assert.equal(removed.status,204);
+  assert.match(removed.cookie,/__Host-videomeet_session=;/);
+  assert.equal(deletes,1);
+  assert.equal(JSON.parse((await call(r.server,'/auth/session',{cookie})).text).authenticated,false);
+});
