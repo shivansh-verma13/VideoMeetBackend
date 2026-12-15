@@ -25,8 +25,19 @@ export function authConfig(env = process.env) {
     const list = env.VIDEOMEET_AUTH_ACCOUNTS_JSON;
     if (list?.length > 50000) return null;
     const dbPath = env.VIDEOMEET_AUTH_DB_PATH || null;
-    const mongoUri = env.VIDEOMEET_STAGING_MONGODB_URI || null;
-    if (mongoUri && (dbPath || !mongoUri.startsWith("mongodb+srv://") || url.origin !== "https://videomeet-private-call-test.onrender.com")) return null;
+    const stagingUri = env.VIDEOMEET_STAGING_MONGODB_URI || null;
+    const publicUri = env.VIDEOMEET_PUBLIC_MONGODB_URI || null;
+    const stagingOrigin = "https://videomeet-private-call-test.onrender.com";
+    if (stagingUri && (publicUri || dbPath || !stagingUri.startsWith("mongodb+srv://") || url.origin !== stagingOrigin)) return null;
+    if (publicUri) {
+      const target = new URL(publicUri);
+      if (dbPath || local || url.origin === stagingOrigin || url.hostname === "localhost" ||
+          !url.hostname.includes(".") || target.protocol !== "mongodb+srv:" ||
+          !target.hostname.endsWith(".mongodb.net") || target.pathname !== "/videomeet_public" ||
+          !target.username || !target.password || target.hash) return null;
+    }
+    const mongoUri = publicUri || stagingUri;
+    const mongoMode = publicUri ? "public" : stagingUri ? "staging" : null;
     const legacy = env.VIDEOMEET_AUTH_USERNAME || env.VIDEOMEET_AUTH_SCRYPT;
     const entries = list ? JSON.parse(list) : legacy ?
       [{ username: env.VIDEOMEET_AUTH_USERNAME, scrypt: env.VIDEOMEET_AUTH_SCRYPT }] : [];
@@ -43,7 +54,7 @@ export function authConfig(env = process.env) {
       const [salt, expected] = credential.split(":").map((part) => Buffer.from(part, "hex"));
       accounts.set(key, { salt, expected, user: { id: "local:" + key, username } });
     }
-    return { origin: url.origin, secure: !local, accounts, dbPath, mongoUri,
+    return { origin: url.origin, secure: !local, accounts, dbPath, mongoUri, mongoMode,
       publicSignup: local || env.VIDEOMEET_PUBLIC_SIGNUP === 'true' };
   } catch {
     return null;
@@ -236,6 +247,23 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5, onSe
     }
     await onSessionsChanged();
     return res.clearCookie(COOKIE, cookieOptions).sendStatus(204);
+  }));
+
+  if (config?.mongoMode === "public") router.post("/delete-account", throttle, parseCredentials, handleAsync(async (req,res) => {
+    const {password} = req.body ?? {};
+    if (typeof password !== "string" || password.length < 1 || password.length > 256 ||
+        Object.keys(req.body ?? {}).length !== 1) return invalidAuth(res);
+    const owner = await recoverableAccount(req);
+    if (!owner) return invalidAuth(res);
+    runningVerifications++;
+    let derived;
+    try { derived = await derive(password,owner.account.salt,64); }
+    finally { runningVerifications--; }
+    if (!timingSafeEqual(derived,owner.account.expected)) return invalidAuth(res);
+    const sessionKey = hash(readToken(req.headers.cookie,COOKIE));
+    if (!await store.deleteAccount(owner.key,owner.user.id,owner.account.expected,sessionKey,now())) return invalidAuth(res);
+    await onSessionsChanged();
+    return res.clearCookie(COOKIE,cookieOptions).sendStatus(204);
   }));
 
   router.post("/logout", handleAsync(async (req, res) => {
