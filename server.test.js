@@ -174,3 +174,14 @@ test("opt-in relay endpoint enforces same-origin session and never puts credenti
   await auth("logout", {cookie});
   assert.equal((await request(cookie)).status, 401);
 });
+
+test("disabling the beta relay route leaves signed-in entry working", async t => {
+  const {origin, signup, auth} = await testServer(t);
+  const cookie = await signup("rollback-fixture");
+  const response = await fetch(origin + "/videomeet/relay", {
+    method: "POST", headers: {Origin: origin, Cookie:cookie},
+  });
+  assert.equal(response.status, 404);
+  const session = await auth("session",{cookie,method:"GET"});
+  assert.equal((await session.json()).user.username, "rollback-fixture");
+});
