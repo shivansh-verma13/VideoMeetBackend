@@ -10,9 +10,9 @@ let authStore;
 if (config.auth?.mongoUri) {
   try {
     const { openMongoAuthStore } = await import("./mongo-auth-store.js");
-    authStore = await openMongoAuthStore(config.auth.mongoUri);
+    authStore = await openMongoAuthStore(config.auth.mongoUri,{mode:config.auth.mongoMode});
   } catch {
-    console.error("VideoMeet staging authentication database is unavailable.");
+    console.error("VideoMeet authentication database is unavailable.");
     process.exit(1);
   }
 }
