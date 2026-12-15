@@ -43,7 +43,8 @@ export function authConfig(env = process.env) {
       const [salt, expected] = credential.split(":").map((part) => Buffer.from(part, "hex"));
       accounts.set(key, { salt, expected, user: { id: "local:" + key, username } });
     }
-    return { origin: url.origin, secure: !local, accounts, dbPath, mongoUri };
+    return { origin: url.origin, secure: !local, accounts, dbPath, mongoUri,
+      publicSignup: local || env.VIDEOMEET_PUBLIC_SIGNUP === 'true' };
   } catch {
     return null;
   }
@@ -146,9 +147,15 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5, onSe
   }));
 
   router.post("/signup", (req, res, next) => {
-    if (!persistent) return res.status(503).json({ error: "SIGNUP_UNAVAILABLE" });
+    if (!persistent || (config.secure && config.publicSignup !== true)) return res.status(503).json({ error: "SIGNUP_UNAVAILABLE" });
     return next();
-  }, throttle, parseCredentials, handleAsync(async (req, res) => {
+  }, throttle, handleAsync(async (_req,res,next) => {
+    // Count attempts, not creations, before expensive verification. Shared store is authoritative.
+    if (config.secure && !await store.attempt("public-signup-global-v1",now(),24*60*60*1000,20)) {
+      return res.status(429).json({error:"TRY_AGAIN_LATER"});
+    }
+    return next();
+  }), parseCredentials, handleAsync(async (req, res) => {
     const { username, password } = req.body ?? {};
     if (typeof username !== "string" || !usernamePattern.test(username) ||
         typeof password !== "string" || password.length < 12 || password.length > 256) {
