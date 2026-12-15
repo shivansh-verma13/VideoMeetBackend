@@ -55,8 +55,10 @@ export function createVideoMeetServer({ auth = null, uiDir = null } = {}, {
     try { return await users.sessionUser(req); }
     catch { return null; }
   };
+  const inviteCalls = Boolean(auth && relayBudget && betaCanSignal);
+  const localDirectCalls = Boolean(auth && !auth.secure && !relayBudget && !betaCanSignal);
   const canSignal = async (user) => {
-    try { return !!user && (!betaCanSignal || (await betaCanSignal(user.id)) === true); }
+    try { return !!user && (localDirectCalls || (inviteCalls && (await betaCanSignal(user.id)) === true)); }
     catch { return false; }
   };
   const isEligible = async (socket) => {
@@ -70,8 +72,8 @@ export function createVideoMeetServer({ auth = null, uiDir = null } = {}, {
     if (auth && !sameOrigin(req)) return res.sendStatus(403);
     next();
   });
-  app.get("/videomeet/config", (_req, res) => res.json({ mode: auth ? "product" : "sample", ...(auth && relayBudget && betaCanSignal ? {relayMode:"invite-beta"} : {}) }));
-  if (auth && relayBudget) {
+  app.get("/videomeet/config", (_req, res) => res.json({ mode: auth ? "product" : "sample", ...(inviteCalls ? {relayMode:"invite-beta"} : {}), callMode: inviteCalls ? "invite-beta" : localDirectCalls ? "local-test" : "off" }));
+  if (inviteCalls) {
     app.post("/videomeet/relay", async (req, res) => {
       if (!sameOrigin(req, true)) return res.sendStatus(403);
       const result = await relayBudget(await sessionUser(req));
