@@ -72,7 +72,15 @@ export function createVideoMeetServer({ auth = null, uiDir = null } = {}, {
     if (auth && !sameOrigin(req)) return res.sendStatus(403);
     next();
   });
-  app.get("/videomeet/config", (_req, res) => res.json({ mode: auth ? "product" : "sample", ...(inviteCalls ? {relayMode:"invite-beta"} : {}), callMode: inviteCalls ? "invite-beta" : localDirectCalls ? "local-test" : "off" }));
+  app.get("/videomeet/config", (_req, res) => res.json({
+    mode: auth ? "product" : "sample",
+    ...(inviteCalls ? { relayMode: "invite-beta" } : {}),
+    callMode: inviteCalls ? "invite-beta" : localDirectCalls ? "local-test" : "off",
+    ...(auth?.secure && auth.mongoMode !== "staging" ? {
+      signupEnabled: auth.publicSignup === true && Boolean(auth.dbPath || auth.mongoUri || authStore),
+      accountDeletionEnabled: auth.mongoMode === "public" && typeof authStore?.deleteAccount === "function",
+    } : {}),
+  }));
   if (inviteCalls) {
     app.post("/videomeet/relay", async (req, res) => {
       if (!sameOrigin(req, true)) return res.sendStatus(403);
