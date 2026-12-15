@@ -3,7 +3,7 @@ import {createRelayBudget} from "./relay-budget.js";
 
 export async function configureInviteBeta({env, config, authStore, fetchImpl}) {
   if (env.VIDEOMEET_INVITE_BETA !== "true") return {};
-  if (!config.auth?.secure || !config.auth.mongoUri || !authStore?.openBetaLedger) {
+  if (!config.auth?.secure || !config.auth.mongoUri || config.auth.mongoMode === 'public' || !authStore?.openBetaLedger) {
     throw Error("Live beta requires HTTPS and the isolated Atlas store");
   }
   const ids = (env.VIDEOMEET_BETA_ACCOUNT_IDS ?? "").split(",").map(x => x.trim()).filter(Boolean);
