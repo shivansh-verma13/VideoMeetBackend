@@ -99,7 +99,7 @@ test("same-origin product entry, valid account sessions, both call directions, a
   const { origin, auth, signup, client } = await testServer(t);
   assert.equal(await (await fetch(origin + "/")).text(), "fictional Screening Room UI");
   const boot = await fetch(origin + "/videomeet/config");
-  assert.deepEqual(await boot.json(), { mode: "product" });
+  assert.deepEqual(await boot.json(), { mode: "product", callMode: "local-test" });
   assert.equal(boot.headers.get("cache-control"), "no-store");
   const first = await signup("fictional-first"), second = await signup("fictional-second");
   const a = client(first, { transports: ["polling"] });
@@ -152,27 +152,22 @@ test("signed-in browser transport can upgrade from polling to WebSocket", async 
   assert.equal((await upgraded)[0].name, "websocket");
 });
 
-test("opt-in relay endpoint enforces same-origin session and never puts credentials in config", async t => {
-  const {origin, signup, auth} = await testServer(t, {
-    relayBudget: async user => user?.username === "invited"
-      ? {status: 200, config: {iceTransportPolicy: "relay", iceServers: []}, expiresAt: 123}
-      : user ? {status: 403, code: "invite_required"} : {status: 401, code: "sign_in_required"},
+test("a relay adapter without an invite admission guard remains disabled", async t => {
+  let providerCalled = false;
+  const {origin, signup, client} = await testServer(t, {
+    relayBudget: async () => { providerCalled = true; throw new Error("must fail closed"); },
   });
-  const request = (cookie, from = origin) => fetch(origin + "/videomeet/relay", {
-    method: "POST",
-    headers: {Origin: from, ...(cookie && {Cookie: cookie})},
+  assert.deepEqual(await (await fetch(origin + "/videomeet/config")).json(), {mode: "product", callMode: "off"});
+  const cookie = await signup("fictional-no-beta");
+  const refused = client(cookie, {transports:["websocket"]});
+  const denied = next(refused, "connect_error");
+  refused.connect();
+  await denied;
+  const blocked = await fetch(origin + "/videomeet/relay", {
+    method: "POST", headers: { Origin: origin, Cookie: cookie },
   });
-  assert.deepEqual(await (await fetch(origin + "/videomeet/config")).json(), {mode: "product"});
-  assert.equal((await request()).status, 401);
-  assert.equal((await request(await signup("not-invited"))).status, 403);
-  const cookie = await signup("invited");
-  assert.equal((await request(cookie, "http://fictional.invalid")).status, 403);
-  const granted = await request(cookie);
-  assert.equal(granted.status, 200);
-  assert.equal(granted.headers.get("cache-control"), "no-store");
-  assert.equal((await granted.json()).expiresAt, 123);
-  await auth("logout", {cookie});
-  assert.equal((await request(cookie)).status, 401);
+  assert.equal(blocked.status, 404);
+  assert.equal(providerCalled, false);
 });
 
 test("disabling the beta relay route leaves signed-in entry working", async t => {
@@ -194,7 +189,7 @@ test("invite beta config discloses mode, not credentials, and gates signaling", 
       : {status:403,code:"invite_required"},
   });
   let allowedID;
-  assert.deepEqual(await (await fetch(origin+"/videomeet/config")).json(),{mode:"product",relayMode:"invite-beta"});
+  assert.deepEqual(await (await fetch(origin+"/videomeet/config")).json(),{mode:"product",relayMode:"invite-beta",callMode:"invite-beta"});
   const allowed=await signup("beta-allowed");
   allowedID=(await (await auth("session",{cookie:allowed,method:"GET"})).json()).user.id;
   assert.ok(allowedID);
@@ -203,6 +198,14 @@ test("invite beta config discloses mode, not credentials, and gates signaling", 
   stranger.connect();
   await denied;
   await open(client(allowed));
-  const out=await fetch(origin+"/videomeet/relay",{method:"POST",headers:{Origin:origin,Cookie:allowed}});
-  assert.equal((await out.json()).readyAt,120);
+  const relay = (cookie, from = origin) => fetch(origin + "/videomeet/relay", {
+    method: "POST", headers: { Origin: from, ...(cookie ? { Cookie: cookie } : {}) },
+  });
+  assert.equal((await relay()).status, 403);
+  assert.equal((await relay(allowed,"http://fictional.invalid")).status, 403);
+  const out = await relay(allowed);
+  assert.equal(out.headers.get("cache-control"), "no-store");
+  assert.equal((await out.json()).readyAt, 120);
+  await auth("logout", {cookie: allowed});
+  assert.equal((await relay(allowed)).status, 403);
 });
