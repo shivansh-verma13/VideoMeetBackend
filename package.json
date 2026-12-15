@@ -5,7 +5,8 @@
   "main": "index.js",
   "type": "module",
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "start:public-auth": "node release/start-public-auth.js"
   },
   "author": "",
   "license": "ISC",
