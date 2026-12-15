@@ -36,8 +36,7 @@ async function runtime(t,{signup=false,seed=false}={}){
 test('optional public account neither advertises relay nor permits authenticated signaling',async t=>{
   const server=await runtime(t,{signup:true});
   const config=await call(server,'/videomeet/config');
-  assert.equal(JSON.parse(config.text).callMode,'off');
-  assert.equal(JSON.parse(config.text).relayMode,undefined);
+  assert.deepEqual(JSON.parse(config.text),{mode:'product',callMode:'off',signupEnabled:true,accountDeletionEnabled:false});
   const registered=await call(server,'/auth/signup',{method:'POST',body:fake});
   assert.equal(registered.status,201);
   assert.match(registered.cookie,/HttpOnly/);
@@ -50,6 +49,7 @@ test('optional public account neither advertises relay nor permits authenticated
 });
 test('public signup opt-in defaults off; enabled signup has a durable global request ceiling',async t=>{
   const closed=await runtime(t);
+  assert.deepEqual(JSON.parse((await call(closed,'/videomeet/config')).text),{mode:'product',callMode:'off',signupEnabled:false,accountDeletionEnabled:false});
   assert.equal((await call(closed,'/auth/signup',{method:'POST',body:fake})).status,503);
   const limited=await runtime(t,{signup:true,seed:true});
   assert.equal((await call(limited,'/auth/signup',{method:'POST',body:fake})).status,429);
@@ -71,6 +71,7 @@ test('public deletion endpoint requires password confirmation and the current si
   const r=createVideoMeetServer(config,{authStore:store});r.server.listen(0,'127.0.0.1');
   await once(r.server,'listening');
   t.after(()=>r.close());
+  assert.deepEqual(JSON.parse((await call(r.server,'/videomeet/config')).text),{mode:'product',callMode:'off',signupEnabled:true,accountDeletionEnabled:true});
   const signed=await call(r.server,'/auth/signup',{method:'POST',body:fake});
   assert.equal(signed.status,201);
   const cookie=signed.cookie.split(';')[0];
@@ -83,4 +84,12 @@ test('public deletion endpoint requires password confirmation and the current si
   assert.match(removed.cookie,/__Host-videomeet_session=;/);
   assert.equal(deletes,1);
   assert.equal(JSON.parse((await call(r.server,'/auth/session',{cookie})).text).authenticated,false);
+});
+
+test('sample does not advertise public account capabilities',async t=>{
+  const r=createVideoMeetServer();
+  r.server.listen(0,'127.0.0.1');
+  await once(r.server,'listening');
+  t.after(()=>r.close());
+  assert.deepEqual(JSON.parse((await call(r.server,'/videomeet/config')).text),{mode:'sample',callMode:'off'});
 });
