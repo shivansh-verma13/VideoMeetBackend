@@ -18,7 +18,7 @@ export function readVideoMeetConfig(env = process.env) {
 }
 
 export function createVideoMeetServer({ auth = null, uiDir = null } = {}, {
-  now = Date.now, sessionSweepMs = 10_000, authStore,
+  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget,
 } = {}) {
   const root = uiDir === null ? null : realpathSync(uiDir);
   if (root && !statSync(join(root, "index.html")).isFile()) throw new Error("Expected a built VideoMeet UI.");
@@ -67,6 +67,14 @@ export function createVideoMeetServer({ auth = null, uiDir = null } = {}, {
     next();
   });
   app.get("/videomeet/config", (_req, res) => res.json({ mode: auth ? "product" : "sample" }));
+  if (auth && relayBudget) {
+    app.post("/videomeet/relay", async (req, res) => {
+      if (!sameOrigin(req, true)) return res.sendStatus(403);
+      const result = await relayBudget(await sessionUser(req));
+      if (result.status !== 200) return res.status(result.status).json({code: result.code});
+      return res.json({relayConfig: result.config, expiresAt: result.expiresAt});
+    });
+  }
   app.use("/auth", users);
   if (root) {
     app.use(express.static(root, { dotfiles: "deny", index: false, redirect: false }));

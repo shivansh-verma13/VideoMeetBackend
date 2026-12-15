@@ -8,7 +8,7 @@ import { once } from "node:events";
 import { io as connect } from "socket.io-client";
 import { createVideoMeetServer, readVideoMeetConfig } from "./server.js";
 
-async function testServer(t) {
+async function testServer(t, options = {}) {
   const temp = await mkdtemp(join(tmpdir(), "videomeet-test-"));
   const reserve = createServer();
   reserve.listen(0, "127.0.0.1");
@@ -25,7 +25,7 @@ async function testServer(t) {
     VIDEOMEET_UI_DIR: ui,
   });
   let time = Date.now();
-  const runtime = createVideoMeetServer(config, { now: () => time, sessionSweepMs: 25 });
+  const runtime = createVideoMeetServer(config, { now: () => time, sessionSweepMs: 25, ...options });
   runtime.server.listen(port, "127.0.0.1");
   await once(runtime.server, "listening");
   const clients = [];
@@ -150,4 +150,27 @@ test("signed-in browser transport can upgrade from polling to WebSocket", async 
   const upgraded = next(socket.io.engine, "upgrade");
   await ready;
   assert.equal((await upgraded)[0].name, "websocket");
+});
+
+test("opt-in relay endpoint enforces same-origin session and never puts credentials in config", async t => {
+  const {origin, signup, auth} = await testServer(t, {
+    relayBudget: async user => user?.username === "invited"
+      ? {status: 200, config: {iceTransportPolicy: "relay", iceServers: []}, expiresAt: 123}
+      : user ? {status: 403, code: "invite_required"} : {status: 401, code: "sign_in_required"},
+  });
+  const request = (cookie, from = origin) => fetch(origin + "/videomeet/relay", {
+    method: "POST",
+    headers: {Origin: from, ...(cookie && {Cookie: cookie})},
+  });
+  assert.deepEqual(await (await fetch(origin + "/videomeet/config")).json(), {mode: "product"});
+  assert.equal((await request()).status, 401);
+  assert.equal((await request(await signup("not-invited"))).status, 403);
+  const cookie = await signup("invited");
+  assert.equal((await request(cookie, "http://fictional.invalid")).status, 403);
+  const granted = await request(cookie);
+  assert.equal(granted.status, 200);
+  assert.equal(granted.headers.get("cache-control"), "no-store");
+  assert.equal((await granted.json()).expiresAt, 123);
+  await auth("logout", {cookie});
+  assert.equal((await request(cookie)).status, 401);
 });
