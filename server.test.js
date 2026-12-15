@@ -1,0 +1,211 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createServer } from "node:net";
+import { once } from "node:events";
+import { io as connect } from "socket.io-client";
+import { createVideoMeetServer, readVideoMeetConfig } from "./server.js";
+
+async function testServer(t, options = {}) {
+  const temp = await mkdtemp(join(tmpdir(), "videomeet-test-"));
+  const reserve = createServer();
+  reserve.listen(0, "127.0.0.1");
+  await once(reserve, "listening");
+  const port = reserve.address().port;
+  await new Promise(resolve => reserve.close(resolve));
+  const origin = `http://127.0.0.1:${port}`;
+  const ui = join(temp, "ui");
+  await mkdir(ui);
+  await writeFile(join(ui, "index.html"), "fictional Screening Room UI");
+  const config = readVideoMeetConfig({
+    VIDEOMEET_AUTH_ENABLED: "true", VIDEOMEET_ALLOW_INSECURE_LOOPBACK: "true",
+    VIDEOMEET_AUTH_ORIGIN: origin, VIDEOMEET_AUTH_DB_PATH: join(temp, "fixture.sqlite"),
+    VIDEOMEET_UI_DIR: ui,
+  });
+  let time = Date.now();
+  const runtime = createVideoMeetServer(config, { now: () => time, sessionSweepMs: 25, ...options });
+  runtime.server.listen(port, "127.0.0.1");
+  await once(runtime.server, "listening");
+  const clients = [];
+  t.after(async () => {
+    for (const socket of clients) socket.disconnect();
+    await runtime.close();
+    await rm(temp, { recursive: true, force: true });
+  });
+  const auth = (path, { cookie, data, origin: from = origin, method = "POST" } = {}) =>
+    fetch(origin + "/auth/" + path, {
+      method,
+      headers: { Origin: from, ...(cookie && { Cookie: cookie }), ...(data && { "Content-Type": "application/json" }) },
+      body: data && JSON.stringify(data),
+    });
+  const signup = async (username) => {
+    const response = await auth("signup", { data: { username, password: "fictional passphrase never used elsewhere" } });
+    assert.equal(response.status, 201);
+    const setCookie = response.headers.get("set-cookie");
+    assert.equal(/(?:^|; )Path=\/(?:;|$)/.test(setCookie), true);
+    assert.equal(/; HttpOnly(?:;|$)/.test(setCookie), true);
+    assert.equal(/; SameSite=Strict(?:;|$)/.test(setCookie), true);
+    assert.equal((await response.json()).user.username, username);
+    return setCookie.split(";")[0];
+  };
+  const client = (cookie, { transports = ["polling", "websocket"], from = origin } = {}) => {
+    const socket = connect(origin, {
+      autoConnect: false, reconnection: false, forceNew: true, transports,
+      extraHeaders: { Origin: from, ...(cookie && { Cookie: cookie }) },
+    });
+    clients.push(socket);
+    return socket;
+  };
+  return {
+    origin, auth, signup, client,
+    expire: () => { time += 9 * 60 * 60 * 1000; },
+  };
+}
+
+function next(socket, event) {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => { socket.off(event, handler); reject(Error("Timed out awaiting " + event)); }, 5000);
+    const handler = (...args) => { clearTimeout(timeout); resolve(args); };
+    socket.once(event, handler);
+  });
+}
+async function open(socket) {
+  const connected = next(socket, "connect");
+  socket.connect();
+  await connected;
+}
+async function offered(caller, callee, callId) {
+  const ringing = next(callee, "calluser");
+  const ack = await caller.timeout(4000).emitWithAck("calluser", {
+    callId, userToCall: callee.id, signalData: { type: "offer" }, name: "Fictional tester",
+  });
+  assert.deepEqual(ack, { ok: true });
+  assert.equal((await ringing)[0].from, caller.id);
+  const accepted = next(caller, "callaccepted");
+  callee.emit("answercall", { callId, signal: { type: "answer" } });
+  assert.equal((await accepted)[0].callId, callId);
+}
+
+test("product configuration fails closed without storage or explicit local opt-in", () => {
+  const env = { VIDEOMEET_AUTH_ENABLED: "true", VIDEOMEET_AUTH_ORIGIN: "http://localhost:8123" };
+  assert.throws(() => readVideoMeetConfig(env), /persistent auth database/);
+  assert.throws(() => readVideoMeetConfig({ ...env, VIDEOMEET_AUTH_DB_PATH: "/fictional" }), /requires HTTPS/);
+  assert.equal(readVideoMeetConfig({}).auth, null);
+});
+
+test("same-origin product entry, valid account sessions, both call directions, and logout cleanup", async t => {
+  const { origin, auth, signup, client } = await testServer(t);
+  assert.equal(await (await fetch(origin + "/")).text(), "fictional Screening Room UI");
+  const boot = await fetch(origin + "/videomeet/config");
+  assert.deepEqual(await boot.json(), { mode: "product", callMode: "local-test" });
+  assert.equal(boot.headers.get("cache-control"), "no-store");
+  const first = await signup("fictional-first"), second = await signup("fictional-second");
+  const a = client(first, { transports: ["polling"] });
+  const b = client(second, { transports: ["websocket"] });
+  await Promise.all([open(a), open(b)]);
+  await offered(a, b, "first-call");
+  const ended = next(b, "callended");
+  a.emit("endcall", { callId: "first-call" });
+  assert.equal((await ended)[0].callId, "first-call");
+  await offered(b, a, "reverse-call");
+  const disconnected = next(a, "disconnect");
+  const survivor = next(b, "callended");
+  assert.equal((await auth("logout", { cookie: first })).status, 204);
+  assert.equal((await disconnected)[0], "io server disconnect");
+  assert.equal((await survivor)[0].callId, "reverse-call");
+  assert.equal(b.connected, true);
+});
+
+test("admission denies absent sessions and only permits the configured origin", async t => {
+  const { signup, client } = await testServer(t);
+  const cookie = await signup("fictional-boundary");
+  for (const socket of [
+    client(null, { transports: ["polling"] }),
+    client(null, { transports: ["websocket"] }),
+    client(cookie, { from: "https://unrelated.example", transports: ["websocket"] }),
+  ]) {
+    const refused = next(socket, "connect_error");
+    socket.connect();
+    await refused;
+    assert.equal(socket.connected, false);
+  }
+});
+
+test("idle socket is disconnected when its authenticated session expires", async t => {
+  const { signup, client, expire } = await testServer(t);
+  const a = client(await signup("fictional-expiry"), { transports: ["websocket"] });
+  await open(a);
+  const ended = next(a, "disconnect");
+  expire();
+  assert.equal((await ended)[0], "io server disconnect");
+});
+
+test("signed-in browser transport can upgrade from polling to WebSocket", async t => {
+  const { signup, client } = await testServer(t);
+  const socket = client(await signup("fictional-upgrade"));
+  const ready = next(socket, "connect");
+  socket.connect();
+  const upgraded = next(socket.io.engine, "upgrade");
+  await ready;
+  assert.equal((await upgraded)[0].name, "websocket");
+});
+
+test("a relay adapter without an invite admission guard remains disabled", async t => {
+  let providerCalled = false;
+  const {origin, signup, client} = await testServer(t, {
+    relayBudget: async () => { providerCalled = true; throw new Error("must fail closed"); },
+  });
+  assert.deepEqual(await (await fetch(origin + "/videomeet/config")).json(), {mode: "product", callMode: "off"});
+  const cookie = await signup("fictional-no-beta");
+  const refused = client(cookie, {transports:["websocket"]});
+  const denied = next(refused, "connect_error");
+  refused.connect();
+  await denied;
+  const blocked = await fetch(origin + "/videomeet/relay", {
+    method: "POST", headers: { Origin: origin, Cookie: cookie },
+  });
+  assert.equal(blocked.status, 404);
+  assert.equal(providerCalled, false);
+});
+
+test("disabling the beta relay route leaves signed-in entry working", async t => {
+  const {origin, signup, auth} = await testServer(t);
+  const cookie = await signup("rollback-fixture");
+  const response = await fetch(origin + "/videomeet/relay", {
+    method: "POST", headers: {Origin: origin, Cookie:cookie},
+  });
+  assert.equal(response.status, 404);
+  const session = await auth("session",{cookie,method:"GET"});
+  assert.equal((await session.json()).user.username, "rollback-fixture");
+});
+
+test("invite beta config discloses mode, not credentials, and gates signaling", async t => {
+  const {origin,signup,auth,client}=await testServer(t,{
+    betaCanSignal: async id => id === allowedID,
+    relayBudget: async user => user?.id === allowedID
+      ? {status:200,config:{iceTransportPolicy:"relay",iceServers:[]},expiresAt:123456,readyAt:120}
+      : {status:403,code:"invite_required"},
+  });
+  let allowedID;
+  assert.deepEqual(await (await fetch(origin+"/videomeet/config")).json(),{mode:"product",relayMode:"invite-beta",callMode:"invite-beta"});
+  const allowed=await signup("beta-allowed");
+  allowedID=(await (await auth("session",{cookie:allowed,method:"GET"})).json()).user.id;
+  assert.ok(allowedID);
+  const stranger=client(await signup("beta-uninvited"),{transports:["websocket"]});
+  const denied=next(stranger,"connect_error");
+  stranger.connect();
+  await denied;
+  await open(client(allowed));
+  const relay = (cookie, from = origin) => fetch(origin + "/videomeet/relay", {
+    method: "POST", headers: { Origin: from, ...(cookie ? { Cookie: cookie } : {}) },
+  });
+  assert.equal((await relay()).status, 403);
+  assert.equal((await relay(allowed,"http://fictional.invalid")).status, 403);
+  const out = await relay(allowed);
+  assert.equal(out.headers.get("cache-control"), "no-store");
+  assert.equal((await out.json()).readyAt, 120);
+  await auth("logout", {cookie: allowed});
+  assert.equal((await relay(allowed)).status, 403);
+});
