@@ -57,8 +57,13 @@ export async function openMongoAuthStore(uri, {mode = "staging"} = {}) {
         const row = await accounts.findOne({ _id: key });
         return row && { user: { id: row.id, username: row.username }, salt: row.salt, expected: row.expected };
       },
-      async signup(key, username, salt, expected) {
-        const id = randomUUID();
+      async signup(key, username, salt, expected, fixtureId) {
+        if (fixtureId !== undefined && (mode !== "public" || !/^vm-fixture-[a-f0-9]{8,32}$/.test(key) ||
+            username !== key || typeof fixtureId !== "string" ||
+            !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(fixtureId))) {
+          throw new Error("Invalid public smoke fixture identity.");
+        }
+        const id = fixtureId ?? randomUUID();
         const claimed = await accounts.updateOne({ _id: key },
           { $setOnInsert: { id, username, salt, expected, recovery: [], version: 0 } }, { upsert: true });
         return claimed.upsertedCount ? { id, username } : null;
