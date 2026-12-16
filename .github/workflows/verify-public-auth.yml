@@ -1,0 +1,31 @@
+name: Verify VideoMeet public auth
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+permissions:
+  contents: read
+jobs:
+  verify-public-auth:
+    name: verify-public-auth
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: public-auth
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24.24.0'
+      - run: npm ci --ignore-scripts --no-audit
+      - run: npm test
+      - name: Verify the pinned Render release build
+        env:
+          VIDEOMEET_PUBLIC_UI_SHA: '600649ce99c181a7d5db0d71477b10f8eb677dc0'
+        run: bash release/build-public-auth.sh
+      - name: Check the generated production entry point
+        run: test -s ui/index.html && test -d ui/assets
