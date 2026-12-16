@@ -6,7 +6,8 @@
   "type": "module",
   "scripts": {
     "test": "node --test",
-    "start:public-auth": "node release/start-public-auth.js"
+    "start:public-auth": "node release/start-public-auth.js",
+    "start:private-ai-review": "node release/start-private-ai-review.js"
   },
   "author": "",
   "license": "ISC",

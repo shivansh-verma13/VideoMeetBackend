@@ -1,7 +1,12 @@
 export function registerCallSignaling(io, {
-  isEligible = () => true, getSharedDeadline = () => undefined, now = Date.now, offerTimeoutMs = 65_000,
+  isEligible = () => true, getSharedDeadline = () => undefined, now = Date.now, offerTimeoutMs = 65_000, verifiedCallConsent,
 } = {}) {
   const bySocket = new Map();
+  const notifyConsent = (action, ...args) => {
+    // A failed AI side channel never prevents a call from ending or opens transcript access.
+    try { Promise.resolve(verifiedCallConsent?.[action](...args)).catch(()=>{}); }
+    catch { /* Only the local consent rehearsal uses this optional side channel. */ }
+  };
 
   function finish(call, reason) {
     if (bySocket.get(call.caller) !== call || bySocket.get(call.callee) !== call) return;
@@ -9,6 +14,7 @@ export function registerCallSignaling(io, {
     clearTimeout(call.deadlineTimer);
     bySocket.delete(call.caller);
     bySocket.delete(call.callee);
+    notifyConsent("ended", call);
     const payload = { callId: call.id, ...(reason && { reason }) };
     io.to(call.caller).emit("callended", payload);
     io.to(call.callee).emit("callended", payload);
@@ -72,6 +78,8 @@ export function registerCallSignaling(io, {
           !data.signal || call.answered) return;
       if (expired(call)) { finish(call, "expired"); return; }
       call.answered = true;
+      const caller = io.sockets.sockets.get(call.caller);
+      if (caller?.connected && socket.connected) notifyConsent("answered", call, caller, socket);
       clearTimeout(call.offerTimer);
       io.to(call.caller).emit("callaccepted", {
         callId: call.id, signal: data.signal, ...(call.expiresAt !== undefined && { expiresAt: call.expiresAt }),

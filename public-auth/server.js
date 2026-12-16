@@ -7,6 +7,8 @@ import { authConfig, createAuthRouter } from "./auth.js";
 import { isVerifiedNetlifyRequest, readNetlifyProxyConfig } from "./netlify-proxy.js";
 import { CALL_BROWSER_ORIGIN, createNetlifyCallTickets, isDirectNetlifyWebSocket } from "./netlify-call-tickets.js";
 import { registerCallSignaling } from "./signaling.js";
+import { createMeetingAIRouter } from "./meeting-ai/router.js";
+import { PRIVATE_AI_ORIGIN, isHostedAiPermit } from "./meeting-ai/private-staging-policy.js";
 
 export function readVideoMeetConfig(env = process.env) {
   const auth = authConfig(env);
@@ -28,8 +30,23 @@ export function readVideoMeetConfig(env = process.env) {
 }
 
 export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy = null } = {}, {
-  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal, netlifyCallPilot,
+  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal, netlifyCallPilot, meetingAIFixture, meetingAIRank, verifiedCallConsent, meetingAIVector, fictionalNotesExporter, meetingAIHostedPermit,
 } = {}) {
+  const pilot = meetingAIFixture && structuredClone(meetingAIFixture);
+  const hostedAI = isHostedAiPermit(meetingAIHostedPermit);
+  if (meetingAIHostedPermit && (!hostedAI || !pilot || auth?.origin !== PRIVATE_AI_ORIGIN ||
+      !auth.secure || !auth.dbPath || auth.mongoUri || auth.publicSignup || netlifyProxy || netlifyCallPilot ||
+      relayBudget || betaCanSignal || verifiedCallConsent || fictionalNotesExporter)) {
+    throw new Error("Meeting AI hosted review is isolated to the dedicated private staging service.");
+  }
+  if (netlifyCallPilot && (pilot || verifiedCallConsent)) throw new Error("Public calling cannot enable fictional Meeting AI.");
+  if(meetingAIVector && !pilot) throw new Error("Vector test adapter requires fictional local meetings.");
+  if (!hostedAI && (pilot || verifiedCallConsent) && (!auth?.dbPath || auth.secure || !["127.0.0.1","[::1]","localhost"].includes(new URL(auth.origin).hostname))) {
+    throw new Error("Meeting AI fixtures require local authenticated test mode.");
+  }
+  if (fictionalNotesExporter !== undefined && (!pilot || typeof fictionalNotesExporter !== "function")) {
+    throw new Error("Notes rehearsal requires a local fictional Meeting AI fixture.");
+  }
   const root = uiDir === null ? null : realpathSync(uiDir);
   if (root && !statSync(join(root, "index.html")).isFile()) throw new Error("Expected a built VideoMeet UI.");
   if (root && auth?.dbPath) {
@@ -103,6 +120,7 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
       relayMode:"public-pilot", signalingOrigin:auth.origin, signalingTransport:"websocket-ticket",
     } : {}),
     callMode: live ? "public-pilot" : !proxied && inviteCalls ? "invite-beta" : !proxied && localDirectCalls ? "local-test" : "off",
+    ...(!proxied && pilot ? { meetingAI: { enabled: true, mode: "fictional", ...(hostedAI ? { deployment: "private-staging" } : {}) } } : {}),
     ...(auth?.secure && auth.mongoMode !== "staging" ? {
       signupEnabled: auth.publicSignup === true && Boolean(auth.dbPath || auth.mongoUri || authStore),
       accountDeletionEnabled: auth.mongoMode === "public" && typeof authStore?.deleteAccount === "function",
@@ -153,6 +171,8 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
       return res.json({relayConfig: result.config, expiresAt: result.expiresAt, ...(result.readyAt ? {readyAt:result.readyAt} : {})});
     });
   }
+  const meetingAI = createMeetingAIRouter({ fixture: pilot, dbPath: pilot ? auth.dbPath + ".meeting-ai" : null, rank: meetingAIRank, vectorAdapter: meetingAIVector, fictionalNotesExporter, hostedPermit: hostedAI ? meetingAIHostedPermit : null, sessionUser, sameOrigin });
+  app.use("/auth/meeting-ai", meetingAI);
   app.use("/auth", users);
   if (root) {
     app.use(express.static(root, { dotfiles: "deny", index: false, redirect: false }));
@@ -200,7 +220,7 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     });
   });
   registerCallSignaling(io, {
-    isEligible, now,
+    isEligible, now, verifiedCallConsent,
     getSharedDeadline(caller, callee) {
       const from = directBindings.get(caller);
       const to = directBindings.get(callee);
@@ -222,7 +242,7 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   let storeClosed = Promise.resolve();
   server.once("close", () => {
     clearInterval(sweep);
-    storeClosed = Promise.resolve(users.close());
+    storeClosed = Promise.all([users.close(),meetingAI.close()]);
   });
   return { app, server, io, async close() { await io.close(); await storeClosed; } };
 }

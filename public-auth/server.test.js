@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import { io as connect } from "socket.io-client";
+import { createVerifiedCallConsent } from "./meeting-ai/verified-call-consent.mjs";
+import { createConsentLedger } from "./meeting-ai/consent-ledger.mjs";
 import { createVideoMeetServer, readVideoMeetConfig } from "./server.js";
 
 async function testServer(t, options = {}) {
@@ -208,4 +210,42 @@ test("invite beta config discloses mode, not credentials, and gates signaling", 
   assert.equal((await out.json()).readyAt, 120);
   await auth("logout", {cookie: allowed});
   assert.equal((await relay(allowed)).status, 403);
+});
+
+test("signed-in sockets establish scoped AI consent; redial does not carry it over", async t => {
+  const docs = new Map(), writes = [];
+  const ledger = createConsentLedger({
+    async findOne({_id}) { return structuredClone(docs.get(_id) ?? null); },
+    async insertOne(doc) { docs.set(doc._id, structuredClone(doc)); writes.push(doc); },
+    async replaceOne({_id, version},next) {
+      if(docs.get(_id)?.version!==version)return {modifiedCount:0};
+      docs.set(_id,structuredClone(next));writes.push(next);return {modifiedCount:1};
+    },
+  });
+  let calls = [], allowed;
+  const bridge=createVerifiedCallConsent({ledger,findVerifiedScope:async accounts=>
+    accounts.every(a=>allowed.includes(a))?{tenantId:"fictional",accountIds:allowed}:null});
+  const verifiedCallConsent={
+    answered(call,...sockets){const opened=bridge.answered(call,...sockets);calls.push({call,opened});return opened;},
+    ended(call){return bridge.ended(call);},
+  };
+  const {auth,signup,client}=await testServer(t,{verifiedCallConsent});
+  const [a,b]=await Promise.all([signup("call-consent-host"),signup("call-consent-guest")]);
+  const session=async cookie=>(await (await auth("session",{method:"GET",cookie})).json()).user.id;
+  allowed=await Promise.all([session(a),session(b)]);
+  const [caller,callee]=[client(a),client(b)];await Promise.all([open(caller),open(callee)]);
+  await offered(caller,callee,"browser-supplied-id");
+  const current=calls[0];const room=await current.opened;
+  assert.notEqual(room.roomId,"browser-supplied-id");
+  assert.deepEqual([...docs.values()][0].roster.slice().sort(),allowed.slice().sort());
+  const principals=allowed.map(accountId=>({accountId,tenantId:"fictional"}));
+  assert.equal(await bridge.authorize(current.call,principals[0]),false);
+  for(const p of principals)assert.equal(await bridge.setConsent(current.call,p,true),true);
+  assert.equal(await bridge.authorize(current.call,principals[0]),true);
+  const ended=next(callee,"callended");caller.emit("endcall",{callId:"browser-supplied-id"});await ended;
+  assert.equal(await bridge.authorize(current.call,principals[0]),false);
+  await offered(callee,caller,"browser-supplied-id");
+  const redial=calls[1];assert.notEqual((await redial.opened).roomId,room.roomId);
+  assert.equal(await bridge.authorize(redial.call,principals[0]),false);
+  assert.ok(writes.some(x=>x.roomId===room.roomId&&!x.active));
 });

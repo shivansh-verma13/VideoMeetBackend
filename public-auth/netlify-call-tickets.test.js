@@ -88,6 +88,7 @@ test("signed Netlify-only consent; cookie-free direct websocket; two-way fiction
   const post=(path,headers)=>fetch(base+"/netlify/videomeet/"+path,{method:"POST",headers});
   const config=await (await fetch(base+"/netlify/videomeet/config",{headers:proxyHeaders})).json();
   assert.equal(config.callMode,"public-pilot");assert.equal(config.signupEnabled,true);
+  assert.equal(config.meetingAI,undefined);
   assert.equal((await post("socket-ticket",{...proxyHeaders,...consent})).status,401);
   assert.equal((await post("socket-ticket",{...cookie(0),...consent})).status,403);
   assert.equal((await post("socket-ticket",{...proxyHeaders,...cookie(0)})).status,403);

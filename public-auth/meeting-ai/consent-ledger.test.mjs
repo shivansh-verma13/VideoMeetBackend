@@ -1,0 +1,79 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createConsentLedger } from "./consent-ledger.mjs";
+
+test("unanimous roster consent survives service restart but not roster change, revocation, or call end", async () => {
+  let doc;
+  const store = {
+    async findOne({ _id }) { return doc?._id === _id ? structuredClone(doc) : null; },
+    async insertOne(next) { assert.equal(doc, undefined); doc = structuredClone(next); },
+    async replaceOne({ _id, version }, next) {
+      if (doc?._id !== _id || doc.version !== version) return { modifiedCount: 0 };
+      doc = structuredClone(next);
+      return { modifiedCount: 1 };
+    },
+  };
+  const host = { tenantId: "fictional", accountId: "host" };
+  const guest = { ...host, accountId: "guest" };
+  const ledger = createConsentLedger(store);
+  const room = { roomId: "call-1", tenantId: host.tenantId };
+  const epoch = await ledger.setRoom({ ...room, rosterSequence: 1, roster: ["host", "guest"] });
+  const grant = { roomId: room.roomId, epoch, granted: true };
+  assert.equal(await ledger.setConsent({ ...host, accountId: "outsider" }, grant), false);
+  assert.equal(await ledger.setConsent({ ...host, tenantId: "other" }, grant), false);
+  assert.equal(await ledger.setConsent(host, grant), true);
+  assert.equal(await ledger.authorize(host, grant), false);
+  assert.equal(await ledger.setConsent(guest, grant), true);
+  const restarted = createConsentLedger(store);
+  assert.equal(await restarted.authorize(guest, grant), true);
+  assert.equal(await restarted.setConsent(guest, { ...grant, granted: false }), true);
+  assert.equal(await ledger.authorize(host, grant), false);
+  assert.equal(await ledger.setConsent(host, grant), false);
+  const fresh = await ledger.setRoom({ ...room, rosterSequence: 2, roster: ["guest", "host"] });
+  assert.notEqual(fresh, epoch);
+  await Promise.all([host, guest].map(p => ledger.setConsent(p, { ...grant, epoch: fresh })));
+  assert.equal(await ledger.authorize(host, { ...grant, epoch: fresh }), true);
+  const changed = await ledger.setRoom({ ...room, rosterSequence: 3, roster: ["host"] });
+  assert.notEqual(changed, fresh);
+  assert.equal(await ledger.authorize(host, { ...grant, epoch: changed }), false);
+  await ledger.setRoom({ ...room, rosterSequence: 4, roster: [] });
+  assert.equal(await ledger.setRoom({ ...room, rosterSequence: 5, roster: ["host"] }), null);
+});
+
+test("ordered room updates and transcript writes cannot beat withdrawal", async () => {
+  const docs = new Map(); let ledger, collide = false;
+  const store = {
+    async findOne({ _id }) { return structuredClone(docs.get(_id) ?? null); },
+    async insertOne(next) { docs.set(next._id, structuredClone(next)); },
+    async replaceOne({ _id, version }, next) {
+      if (collide && next.snapshot?.revision === 2) {
+        collide = false;
+        await ledger.setConsent(host, { roomId: room.roomId, epoch, granted: false });
+      }
+      if (docs.get(_id)?.version !== version) return { modifiedCount: 0 };
+      docs.set(_id, structuredClone(next));
+      return { modifiedCount: 1 };
+    },
+  };
+  ledger = createConsentLedger(store);
+  const host = { tenantId: "fictional", accountId: "host" };
+  const guest = { ...host, accountId: "guest" };
+  const room = { tenantId: host.tenantId, roomId: "callA" }, roster = ["host", "guest"];
+  const epoch = await ledger.setRoom({ ...room, roster, rosterSequence: 5 });
+  assert.equal(await ledger.setRoom({ ...room, roster, rosterSequence: 6 }), epoch);
+  for (const seq of [5, 6]) assert.equal(await ledger.setRoom({ ...room, roster: ["host"], rosterSequence: seq }), null);
+  for (const user of [host, guest]) await ledger.setConsent(user, { roomId: room.roomId, epoch, granted: true });
+  const snapshot = { roomId: room.roomId, epoch, revision: 1,
+    segments: [{ segmentId: "s", text: "Fictional recap.", startMs: 50, endMs: 200 }] };
+  assert.equal(await ledger.ingest(host, snapshot), true);
+  assert.equal(await ledger.ingest(guest, snapshot), false);
+  assert.equal((await ledger.readRevision(guest, snapshot)).segments[0].startMs, 50);
+  assert.equal(await ledger.readRevision({ ...guest, tenantId: "other" }, snapshot), null);
+  assert.equal(await ledger.readRevision({ ...guest, accountId: "outsider" }, snapshot), null);
+  collide = true;
+  assert.equal(await ledger.ingest(host, { ...snapshot, revision: 2 }), false);
+  assert.equal(await ledger.readRevision(host, snapshot), null);
+  assert.equal([...docs.values()][0].snapshot, null);
+  assert.equal(await ledger.setRoom({ ...room, roomId: "closed", roster: [], rosterSequence: 9 }), null);
+  assert.equal(await ledger.setRoom({ ...room, roomId: "closed", roster, rosterSequence: 8 }), null);
+});
