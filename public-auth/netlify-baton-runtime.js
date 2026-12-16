@@ -10,5 +10,20 @@ export async function configureNetlifyBatonPilot({env, config, authStore, now=Da
     throw Error("Verified canonical public account ingress is required.");
   }
   const pilot=await configurePublicCallPilot({env,config,authStore,now});
-  return {...pilot,ticketStore:await authStore.openPublicSocketTicketStore()};
+  const ticketStore=await authStore.openPublicSocketTicketStore();
+  if (typeof ticketStore?.replace!=="function" || typeof ticketStore?.take!=="function") {
+    throw Error("Public socket ticket storage is unavailable.");
+  }
+  return {...pilot,ticketStore};
+}
+
+export async function loadOptionalNetlifyBatonPilot(options, warn=console.warn) {
+  try {
+    return await configureNetlifyBatonPilot(options);
+  } catch {
+    // The error may come from provider setup, JSON input, or MongoDB;
+    // logging even its message could disclose credentials or settings.
+    warn("Public calling unavailable. Existing accounts remain available.");
+    return null;
+  }
 }
