@@ -249,3 +249,66 @@ test("signed-in sockets establish scoped AI consent; redial does not carry it ov
   assert.equal(await bridge.authorize(redial.call,principals[0]),false);
   assert.ok(writes.some(x=>x.roomId===room.roomId&&!x.active));
 });
+
+test("loopback speech is off by default and answers only for opted-in actual call sessions", async t => {
+  const docs = new Map();
+  const ledger = createConsentLedger({
+    async findOne({ _id }) { return structuredClone(docs.get(_id) ?? null); },
+    async insertOne(doc) { docs.set(doc._id, structuredClone(doc)); },
+    async replaceOne({ _id, version }, doc) {
+      if (docs.get(_id)?.version !== version) return { modifiedCount: 0 };
+      docs.set(_id, structuredClone(doc));
+      return { modifiedCount: 1 };
+    },
+  });
+  const disabled = await testServer(t);
+  assert.equal((await fetch(disabled.origin + "/meeting-ai/speech/segments", {method:"POST"})).status, 404);
+  assert.throws(() => createVideoMeetServer({}, { loopbackSpeechLedger: ledger }), /isolated loopback/);
+  const verified = createVerifiedCallConsent({ ledger, async findVerifiedScope(accountIds) {
+    return { tenantId:"fixture", accountIds, fictional:true };
+  } });
+  let trustedCall, published;
+  const scopeReady = new Promise(resolve => { published = resolve; });
+  const server = await testServer(t, {loopbackSpeechLedger:ledger, verifiedCallConsent:{
+    ...verified,
+    async answered(call,...participants) {
+      const result=await verified.answered(call,...participants);
+      trustedCall=call;
+      published(result);
+      return result;
+    },
+  }});
+  const aCookie=await server.signup("speech-host");
+  const bCookie=await server.signup("speech-guest");
+  const eCookie=await server.signup("speech-outsider");
+  const principal=async cookie=>({tenantId:"fixture",accountId:
+    (await (await server.auth("session",{cookie,method:"GET"})).json()).user.id});
+  const a=await principal(aCookie),b=await principal(bCookie);
+  const caller=server.client(aCookie),callee=server.client(bCookie);
+  await Promise.all([open(caller),open(callee)]);
+  await offered(caller,callee,"fictional-speech-call");
+  const {roomId}=await scopeReady;
+  const {epoch}=verified.resolveCurrentFictional({roomId,accountId:a.accountId});
+  const post=(path,cookie,data,origin=server.origin)=>fetch(server.origin+"/meeting-ai/speech/"+path,{
+    method:"POST",headers:{Cookie:cookie,Origin:origin,"Content-Type":"application/json"},body:JSON.stringify(data),
+  });
+  const payload={roomId,epoch,streamId:"fixture",ordinal:0,text:"The fictional launch moves to Thursday."};
+  assert.equal((await post("segments",aCookie,payload,"https://unrelated.invalid")).status,403);
+  assert.equal((await post("segments",aCookie,payload)).status,404);
+  assert.equal(await verified.setConsent(trustedCall,a,true),true);
+  assert.equal(await verified.setConsent(trustedCall,b,true),true);
+  assert.equal((await post("segments",eCookie,payload)).status,404);
+  const result=await post("segments",aCookie,payload);
+  assert.equal(result.status,200);
+  assert.equal(result.headers.get("Cache-Control"),"no-store");
+  const {revision,segmentId}=await result.json();
+  const query={roomId,epoch,revision};
+  assert.deepEqual(await (await post("revision",bCookie,query)).json(),
+    {revision,segments:[{segmentId,text:payload.text}]});
+  assert.equal(await verified.setConsent(trustedCall,b,false),true);
+  assert.equal((await post("revision",aCookie,query)).status,404);
+  const ended=next(callee,"callended");
+  caller.emit("endcall",{callId:"fictional-speech-call"});
+  await ended;
+  assert.equal((await post("segments",aCookie,payload)).status,404);
+});

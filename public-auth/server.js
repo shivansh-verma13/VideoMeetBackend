@@ -8,6 +8,7 @@ import { isVerifiedNetlifyRequest, readNetlifyProxyConfig } from "./netlify-prox
 import { CALL_BROWSER_ORIGIN, createNetlifyCallTickets, isDirectNetlifyWebSocket } from "./netlify-call-tickets.js";
 import { registerCallSignaling } from "./signaling.js";
 import { createMeetingAIRouter } from "./meeting-ai/router.js";
+import { createStagingSpeechHandlers } from "./meeting-ai/staging-speech-handlers.mjs";
 import { PRIVATE_AI_ORIGIN, isHostedAiPermit } from "./meeting-ai/private-staging-policy.js";
 
 export function readVideoMeetConfig(env = process.env) {
@@ -30,7 +31,7 @@ export function readVideoMeetConfig(env = process.env) {
 }
 
 export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy = null } = {}, {
-  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal, netlifyCallPilot, meetingAIFixture, meetingAIRank, verifiedCallConsent, meetingAIVector, fictionalNotesExporter, meetingAIHostedPermit,
+  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal, netlifyCallPilot, meetingAIFixture, meetingAIRank, verifiedCallConsent, meetingAIVector, fictionalNotesExporter, meetingAIHostedPermit, loopbackSpeechLedger,
 } = {}) {
   const pilot = meetingAIFixture && structuredClone(meetingAIFixture);
   const hostedAI = isHostedAiPermit(meetingAIHostedPermit);
@@ -46,6 +47,13 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   }
   if (fictionalNotesExporter !== undefined && (!pilot || typeof fictionalNotesExporter !== "function")) {
     throw new Error("Notes rehearsal requires a local fictional Meeting AI fixture.");
+  }
+  if (loopbackSpeechLedger !== undefined && (
+    !auth?.dbPath || auth.secure || auth.mongoUri || new URL(auth.origin).hostname !== "127.0.0.1" ||
+    netlifyProxy || netlifyCallPilot || relayBudget || betaCanSignal || hostedAI || pilot ||
+    typeof verifiedCallConsent?.resolveCurrentFictional !== "function"
+  )) {
+    throw new Error("Speech rehearsal requires isolated loopback authentication and verified fictional signaling.");
   }
   const root = uiDir === null ? null : realpathSync(uiDir);
   if (root && !statSync(join(root, "index.html")).isFile()) throw new Error("Expected a built VideoMeet UI.");
@@ -173,6 +181,21 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   }
   const meetingAI = createMeetingAIRouter({ fixture: pilot, dbPath: pilot ? auth.dbPath + ".meeting-ai" : null, rank: meetingAIRank, vectorAdapter: meetingAIVector, fictionalNotesExporter, hostedPermit: hostedAI ? meetingAIHostedPermit : null, sessionUser, sameOrigin });
   app.use("/auth/meeting-ai", meetingAI);
+  if (loopbackSpeechLedger !== undefined) {
+    const isLocalOrigin = (req, strict) =>
+      req.socket.remoteAddress === "127.0.0.1" && sameOrigin(req, strict);
+    const speech = createStagingSpeechHandlers({
+      enabled: true, fictionalOnly: true, sameOrigin: isLocalOrigin, sessionUser,
+      resolveCurrent: verifiedCallConsent.resolveCurrentFictional, ledger: loopbackSpeechLedger,
+    });
+    const requireLocalOrigin = (req, res, next) => {
+      res.set("Cache-Control", "no-store");
+      return isLocalOrigin(req, true) ? next() : res.status(403).json({code:"forbidden"});
+    };
+    const parseSpeech = express.json({ limit: "8kb" });
+    app.post("/meeting-ai/speech/segments", requireLocalOrigin, parseSpeech, speech.append);
+    app.post("/meeting-ai/speech/revision", requireLocalOrigin, parseSpeech, speech.read);
+  }
   app.use("/auth", users);
   if (root) {
     app.use(express.static(root, { dotfiles: "deny", index: false, redirect: false }));
