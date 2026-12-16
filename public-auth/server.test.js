@@ -252,7 +252,7 @@ test("signed-in sockets establish scoped AI consent; redial does not carry it ov
 });
 
 // Opt in with the absolute path to Video-Meet's frontend/webrtc/src/screening
-// at 0f063118dcdffb886096e64b24aab252683eb632 (fictional speech bridge).
+// at f5eb04b94c27228b39efdae2ca2e9ad3c88456cb (fictional speech bridge).
 const bridgeDir = process.env.VIDEOMEET_TEST_SPEECH_BRIDGE_DIR;
 test("loopback speech is off by default and answers only for opted-in actual call sessions", { timeout: 15_000 }, async t => {
   const docs = new Map();
@@ -319,19 +319,17 @@ test("loopback speech is off by default and answers only for opted-in actual cal
   let result, checkRevokedClient, questionClient;
   if (bridgeDir) {
     const fromFrontend = file => import(pathToFileURL(join(bridgeDir, file)).href);
-    const { createFictionalSpeechBridge } = await fromFrontend("stagingSpeechBridge.mjs");
+    const { createLoopbackSpeechReview } = await fromFrontend("loopbackSpeechReview.mjs");
     const { createLocalSpeechCapture } = await fromFrontend("localSpeechCapture.mjs");
-    // Exercise the real frontend modules via their dependency seams. This fixture
-    // adapts fetch to the real loopback HTTP server; it is not an HTTPS browser test.
-    let consented = true, recognizer, notified;
+    // The dependency seams synthesize speech and attach the authenticated
+    // cookie for Node fetch; the server and loopback transport are real.
+    let recognizer, notified;
     const requests = [];
-    const fixtureOrigin = "https://fictional.invalid";
-    const bridge = createFictionalSpeechBridge({
-      privateFictionalStaging:true, stagingOrigin:fixtureOrigin, browserOrigin:fixtureOrigin,
-      readVerifiedScope:()=>({ roomId, epoch, fictional:true, consented }),
-      uuid:()=>"fixture",
+    const review = createLoopbackSpeechReview({
+      explicitlyFictional:true,browserOrigin:server.origin,uuid:()=>"fixture",
       async fetcher(path, init) {
-        assert.ok(["/meeting-ai/speech/segments","/meeting-ai/speech/answer"].includes(path));
+        assert.ok(["/meeting-ai/speech/segments","/meeting-ai/speech/answer",
+          "/meeting-ai/speech/scope"].includes(path));
         assert.equal(init.credentials,"same-origin");
         assert.equal(init.redirect,"error");
         if(path.endsWith("/segments")) requests.push(JSON.parse(init.body));
@@ -342,7 +340,9 @@ test("loopback speech is off by default and answers only for opted-in actual cal
         return response;
       },
     });
-    questionClient=bridge.openAnswer();
+    assert.deepEqual(await review.refresh(),{...initial,granted:true,consented:true});
+    t.after(()=>review.close());
+    questionClient=review.openAnswer();
     assert.ok(questionClient);
     t.after(()=>questionClient.cancel());
     class FictionalRecognition {
@@ -360,11 +360,11 @@ test("loopback speech is off by default and answers only for opted-in actual cal
       abort() {}
     }
     const syntheticTrack = {kind:"audio",readyState:"live",enabled:true,muted:false};
-    const stream=bridge.open();
+    const stream=review.openSpeech();
     assert.ok(stream);
     const delivered=new Promise(resolve=>{notified=resolve;});
     const capture=createLocalSpeechCapture({
-      Recognition:FictionalRecognition, isGranted:scope=>consented&&scope===epoch,
+      Recognition:FictionalRecognition, isGranted:scope=>review.current()?.consented===true&&scope===review.current()?.epoch,
       onSegment:async segment=>notified(await stream.onSegment(segment)),
     });
     t.after(()=>{stream.cancel();capture.cancel();});
@@ -379,7 +379,7 @@ test("loopback speech is off by default and answers only for opted-in actual cal
       assert.equal(await stream.onSegment({...payload,ordinal:1}),false);
       assert.equal(requests.length,2);
       assert.equal(result.status,404);
-      consented=false;
+      assert.equal((await review.refresh()).consented,false);
       assert.equal(await stream.onSegment({...payload,ordinal:2}),false);
       assert.equal(requests.length,2);
     };
