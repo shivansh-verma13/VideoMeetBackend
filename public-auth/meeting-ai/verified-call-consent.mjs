@@ -12,13 +12,14 @@ export function createVerifiedCallConsent({ledger, findVerifiedScope}) {
     const accounts = [caller?.data?.userId, callee?.data?.userId];
     if (caller?.connected !== true || callee?.connected !== true || !accounts.every(id) ||
         accounts[0] === accounts[1] || live.has(call)) return null;
-    const entry = {roomId:randomUUID(), accounts, tenantId:null, epoch:null, seq:0};
+    const entry = {roomId:randomUUID(), accounts, tenantId:null, epoch:null, seq:0, fictional:false};
     live.set(call, entry);
     return (async () => {
       const scope = await findVerifiedScope(accounts.slice());
       if (live.get(call) !== entry || !id(scope?.tenantId) || !Array.isArray(scope.accountIds) ||
           !accounts.every(a=>scope.accountIds.includes(a))) return null;
       entry.tenantId=scope.tenantId;
+      entry.fictional=scope.fictional===true;
       const epoch=await ledger.setRoom({tenantId:entry.tenantId,roomId:entry.roomId,roster:accounts,rosterSequence:++entry.seq});
       if (live.get(call)!==entry || !epoch) return null;
       entry.epoch=epoch;
@@ -56,5 +57,13 @@ export function createVerifiedCallConsent({ledger, findVerifiedScope}) {
     const result=await ledger.readRevision(principal,{roomId:entry.roomId,epoch:entry.epoch,revision});
     return live.get(call)===entry ? result : null;
   }
-  return {answered,ended,authorize,setConsent,read};
+  function resolveCurrentFictional({accountId, roomId}={}) {
+    if (!id(accountId) || !id(roomId)) return null;
+    for (const entry of live.values()) {
+      if (entry.roomId !== roomId || !entry.epoch || !entry.fictional || !entry.accounts.includes(accountId)) continue;
+      return { tenantId: entry.tenantId, roomId, epoch: entry.epoch, roster: [...entry.accounts], fictional: true };
+    }
+    return null;
+  }
+  return {answered,ended,authorize,setConsent,read,resolveCurrentFictional};
 }

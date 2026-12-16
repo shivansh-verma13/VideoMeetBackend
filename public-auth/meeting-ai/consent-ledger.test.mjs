@@ -156,3 +156,51 @@ test('a captured fictional utterance can be cited only at its current consent re
   await ledger.setConsent(guest, { roomId, epoch, granted: false });
   assert.equal((await answer(host, context, question)).status, "no_answer");
 });
+
+test('post-call citations require unanimous separate retention consent and stop after withdrawal or expiry', async () => {
+  const { createSpeechCitedAnswer } = await import("./speech-cited-answer.mjs");
+  const docs = new Map();
+  let time = 100000;
+  const ledger = createConsentLedger({
+    findOne: async ({ _id }) => structuredClone(docs.get(_id) ?? null),
+    insertOne: async (next) => { docs.set(next._id, structuredClone(next)); },
+    replaceOne: async ({ _id, version }, next) => {
+      if (docs.get(_id).version !== version) return { modifiedCount: 0 };
+      docs.set(_id, structuredClone(next));
+      return { modifiedCount: 1 };
+    },
+  }, { now: () => time });
+  const tenantId = "fictional";
+  const a = { tenantId, accountId: "alice" };
+  const b = { tenantId, accountId: "bob" };
+  const outsider = { tenantId, accountId: "outsider" };
+  const phrase = "The moon sail launch moves to Thursday.";
+  async function start(roomId) {
+    const epoch = await ledger.setRoom({ tenantId, roomId, roster: ["alice", "bob"], rosterSequence: 0 });
+    const context = { roomId, epoch, revision: 0 };
+    for (const p of [a, b]) await ledger.setConsent(p, { ...context, granted: true });
+    await ledger.appendSpeech(a, { ...context, streamId: "fixture", ordinal: 0, text: phrase });
+    return context;
+  }
+  const answer = createSpeechCitedAnswer(ledger, { finalized: true });
+  const question = "When is the moon sail launch?";
+  const refused = await start("no-retention");
+  assert.equal(await ledger.allowPostCallRecap(a, refused), true);
+  assert.equal(await ledger.finishForPostCallRecap({ tenantId, ...refused }), null);
+  assert.equal((await answer(a, refused, question)).status, "no_answer");
+  const approved = await start("approved");
+  assert.equal(await ledger.allowPostCallRecap(outsider, approved), false);
+  for (const p of [a, b]) assert.equal(await ledger.allowPostCallRecap(p, approved), true);
+  assert.equal(await ledger.finishForPostCallRecap({ tenantId, ...approved }), 0);
+  assert.equal(await ledger.appendSpeech(a, { ...approved, streamId: "fixture", ordinal: 1, text: phrase }), null);
+  assert.equal((await answer(b, approved, question)).body[0].text, phrase);
+  assert.equal((await answer(outsider, approved, question)).status, "no_answer");
+  assert.equal(await ledger.withdrawPostCallRecap(b, approved), true);
+  assert.equal(await ledger.finishForPostCallRecap({ tenantId, ...approved }), null);
+  assert.equal((await answer(a, approved, question)).status, "no_answer");
+  const expiring = await start("expiring");
+  for (const p of [a, b]) await ledger.allowPostCallRecap(p, expiring);
+  assert.equal(await ledger.finishForPostCallRecap({ tenantId, ...expiring }), 0);
+  time += 86400000;
+  assert.equal(await ledger.readFinalizedSpeech(b, expiring), null);
+});

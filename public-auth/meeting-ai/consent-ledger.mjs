@@ -8,7 +8,7 @@ const recordingAllowed = s => s.active && s.roster.length > 0 &&
 // The collection is authoritative. Only the verified signaling service may call
 // setRoom. HTTP handlers can call setConsent only with their session principal.
 // A server-generated roomId must denote a single call, not be reused on redial.
-export function createConsentLedger(collection) {
+export function createConsentLedger(collection, { now = Date.now } = {}) {
   async function setRoom({ tenantId, roomId, roster, rosterSequence }) {
     if (!id(tenantId) || !id(roomId) || !Array.isArray(roster) || roster.length > 30 ||
       !Number.isSafeInteger(rosterSequence) || rosterSequence < 0 || !roster.every(id) || new Set(roster).size !== roster.length) throw Error("invalid_roster");
@@ -49,7 +49,7 @@ export function createConsentLedger(collection) {
       const next = { ...old, version: old.version + 1,
         epoch: granted ? old.epoch : randomUUID(),
         granted: granted ? [...old.granted, principal.accountId] : [],
-        ...(!granted ? { snapshot: null } : {}) };
+        ...(!granted ? { snapshot: null, recapGrants: [] } : {}) };
       if ((await collection.replaceOne({ _id, version: old.version }, next)).modifiedCount === 1) return true;
     }
     throw Error("consent_contention");
@@ -119,6 +119,67 @@ export function createConsentLedger(collection) {
     throw Error("consent_contention");
   }
 
+  // Meeting participation/recording is not permission to retain a recap.
+  // The signed-in route must bind principal to the verified call and epoch.
+  async function allowPostCallRecap(principal, { roomId, epoch } = {}) {
+    if (!validRequest(principal, roomId, epoch, 0)) return false;
+    const _id = key(principal.tenantId, roomId);
+    for (let i = 0; i < 8; i++) {
+      const state = await collection.findOne({ _id });
+      if (!canRead(state, principal, epoch)) return false;
+      const grants = state.recapGrants ?? [];
+      if (grants.includes(principal.accountId)) return true;
+      const next = { ...state, recapGrants: [...grants, principal.accountId], version: state.version + 1 };
+      if ((await collection.replaceOne({ _id, version: state.version }, next)).modifiedCount === 1) return true;
+    }
+    throw Error("consent_contention");
+  }
+
+  // Trusted room controller only, on intentional completion (never for a
+  // browser-supplied end event). Fail closed if any retention approval is absent.
+  async function finishForPostCallRecap({ tenantId, roomId, epoch } = {}) {
+    if (!id(tenantId) || !id(roomId) || !id(epoch)) return null;
+    const _id = key(tenantId, roomId);
+    for (let i = 0; i < 8; i++) {
+      const state = await collection.findOne({ _id });
+      if (state?.epoch !== epoch) return null;
+      if (!state.active) return state.finalized?.expiresAt > now() ? state.finalized.revision : null;
+      const allowed = state.snapshot?.kind === "speech" && recordingAllowed(state) &&
+        state.roster.every(account => state.recapGrants?.includes(account));
+      const finalized = allowed ? { ...state.snapshot, expiresAt: now() + 24 * 60 * 60 * 1000 } : null;
+      const next = { ...state, active: false, granted: [], recapGrants: [], snapshot: null,
+        finalized, version: state.version + 1 };
+      if ((await collection.replaceOne({ _id, version: state.version }, next)).modifiedCount === 1) {
+        return finalized?.revision ?? null;
+      }
+    }
+    throw Error("consent_contention");
+  }
+
+  async function readFinalizedSpeech(principal, { roomId, epoch, revision } = {}) {
+    if (!validRequest(principal, roomId, epoch, revision)) return null;
+    const state = await collection.findOne({ _id: key(principal.tenantId, roomId) });
+    if (!state || state.active || state.epoch !== epoch || !state.roster.includes(principal.accountId) ||
+        state.finalized?.revision !== revision || state.finalized.expiresAt <= now()) return null;
+    return { revision, segments: state.finalized.segments.map(segment => ({ ...segment })) };
+  }
+
+  // Withdraw atomically with the active epoch's opts or a sealed recap. This
+  // clears both the transcript and the ability to answer from its old citations.
+  async function withdrawPostCallRecap(principal, { roomId, epoch } = {}) {
+    if (!validRequest(principal, roomId, epoch, 0)) return false;
+    const _id = key(principal.tenantId, roomId);
+    for (let i = 0; i < 8; i++) {
+      const state = await collection.findOne({ _id });
+      if (!state || state.epoch !== epoch || !state.roster.includes(principal.accountId)) return false;
+      if (!state.active && !state.finalized) return true;
+      const next = { ...state, epoch: state.active ? randomUUID() : epoch,
+        granted: [], recapGrants: [], snapshot: null, finalized: null, version: state.version + 1 };
+      if ((await collection.replaceOne({ _id, version: state.version }, next)).modifiedCount === 1) return true;
+    }
+    throw Error("consent_contention");
+  }
+
   async function readRevision(principal, { roomId, epoch, revision }) {
     if (!validRequest(principal, roomId, epoch, revision)) return null;
     const state = await collection.findOne({ _id: key(principal.tenantId, roomId) });
@@ -126,5 +187,5 @@ export function createConsentLedger(collection) {
     return { revision, segments: state.snapshot.segments.map(segment => ({ ...segment })) };
   }
 
-  return { setRoom, setConsent, authorize, ingest, appendSpeech, readRevision };
+  return { setRoom, setConsent, authorize, ingest, appendSpeech, readRevision, allowPostCallRecap, finishForPostCallRecap, readFinalizedSpeech, withdrawPostCallRecap };
 }

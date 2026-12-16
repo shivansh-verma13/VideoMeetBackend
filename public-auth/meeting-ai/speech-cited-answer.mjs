@@ -2,10 +2,11 @@ import { createCitedAnswerComposer } from "./cited-answer-composer.mjs";
 
 // Exact current-revision adapter, not a public route. The trusted call context
 // must supply roomId and epoch; allowed rooms are not chosen by the browser.
-export function createSpeechCitedAnswer(ledger) {
-  if (typeof ledger?.readRevision !== "function") throw new TypeError("Consent ledger required");
+export function createSpeechCitedAnswer(ledger, { finalized = false } = {}) {
+  const readRevision = finalized ? ledger?.readFinalizedSpeech : ledger?.readRevision;
+  if (typeof readRevision !== "function") throw new TypeError("Consent ledger required");
   return async (principal, { roomId, epoch, revision }, question) => {
-    const resolveSnapshot = p => ledger.readRevision(p, { roomId, epoch, revision });
+    const resolveSnapshot = p => readRevision(p, { roomId, epoch, revision });
     const compose = createCitedAnswerComposer({
       async retrieve(p) {
         const snapshot = await resolveSnapshot(p);
