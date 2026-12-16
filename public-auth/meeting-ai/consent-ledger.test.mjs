@@ -77,3 +77,50 @@ test("ordered room updates and transcript writes cannot beat withdrawal", async 
   assert.equal(await ledger.setRoom({ ...room, roomId: "closed", roster: [], rosterSequence: 9 }), null);
   assert.equal(await ledger.setRoom({ ...room, roomId: "closed", roster, rosterSequence: 8 }), null);
 });
+
+test('speech append is consent-bound, idempotent and cannot be replaced by bulk ingest', async () => {
+  let doc, collision = false;
+  const members = ['fictional-a', 'fictional-b'];
+  const host = { tenantId: 'fictional', accountId: members[0] };
+  const guest = { ...host, accountId: members[1] };
+  const roomId = 'test';
+  const collection = {
+    findOne: async ({ _id }) => doc?._id === _id ? structuredClone(doc) : null,
+    insertOne: async next => { doc = structuredClone(next); },
+    replaceOne: async ({ _id, version }, next) => {
+      if (collision && next.snapshot?.segments.length === 3) {
+        collision = false;
+        await ledger.setConsent(guest, { roomId, epoch, granted: false });
+      }
+      if (doc._id !== _id || doc.version !== version) return { modifiedCount: 0 };
+      doc = structuredClone(next);
+      return { modifiedCount: 1 };
+    },
+  };
+  const ledger = createConsentLedger(collection);
+  const epoch = await ledger.setRoom({ tenantId: host.tenantId, roomId, roster: members, rosterSequence: 1 });
+  const row = { roomId, epoch, streamId: 'test-stream', ordinal: 0, text: 'Fictional launch on Thursday.' };
+  assert.equal(await ledger.appendSpeech(host, row), null);
+  await ledger.setConsent(host, { roomId, epoch, granted: true });
+  assert.equal(await ledger.appendSpeech(host, row), null);
+  await ledger.setConsent(guest, { roomId, epoch, granted: true });
+  assert.equal(await ledger.appendSpeech({ ...host, accountId: 'outsider' }, row), null);
+  assert.equal(await ledger.appendSpeech({ ...host, tenantId: 'foreign' }, row), null);
+  const first = await ledger.appendSpeech(host, row);
+  assert.equal(first.revision, 0);
+  assert.equal(await ledger.appendSpeech(host, { ...row, text: 'Changed text' }), null);
+  const second = await ledger.appendSpeech(guest, row);
+  assert.equal(second.revision, 1);
+  assert.notEqual(second.segmentId, first.segmentId);
+  assert.deepEqual(await ledger.appendSpeech(host, row), first);
+  const snapshot = await ledger.readRevision(guest, { roomId, epoch, revision: second.revision });
+  assert.equal(snapshot.segments[0].speakerId, host.accountId);
+  assert.equal(snapshot.segments[1].speakerId, guest.accountId);
+  assert.equal(await ledger.ingest(host, { roomId, epoch, revision: 2,
+    segments: [{ segmentId: 'not-authorized', text: 'Replacement', startMs: 0, endMs: 100 }]
+  }), false);
+  collision = true;
+  assert.equal(await ledger.appendSpeech(guest, { ...row, ordinal: 1 }), null);
+  assert.equal(await ledger.readRevision(host, { roomId, epoch, revision: 1 }), null);
+  assert.equal(doc.snapshot, null);
+});

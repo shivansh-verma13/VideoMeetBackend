@@ -83,9 +83,38 @@ export function createConsentLedger(collection) {
     const _id = key(principal.tenantId, roomId);
     for (let i = 0; i < 8; i++) {
       const state = await collection.findOne({ _id });
-      if (!canRead(state, principal, epoch) || revision <= (state.snapshot?.revision ?? -1)) return false;
+      if (!canRead(state, principal, epoch) || state.snapshot?.kind === 'speech' || revision <= (state.snapshot?.revision ?? -1)) return false;
       const next = { ...state, version: state.version + 1, snapshot: { revision, segments: exact } };
       if ((await collection.replaceOne({ _id, version: state.version }, next)).modifiedCount === 1) return true;
+    }
+    throw Error("consent_contention");
+  }
+
+  // Only an authenticated, call-bound pipeline may call this method. Receipt
+  // time is not a media timestamp. Call closure and withdrawal rules are unchanged.
+  async function appendSpeech(principal, { roomId, epoch, streamId, ordinal, text } = {}) {
+    if (!validRequest(principal, roomId, epoch, 0) || !id(streamId) ||
+        !Number.isSafeInteger(ordinal) || ordinal < 0 || ordinal > 999 ||
+        typeof text !== "string" || !text.trim() || text.length > 1000) return null;
+    const _id = key(principal.tenantId, roomId);
+    const utterance = text.trim();
+    for (let i = 0; i < 8; i++) {
+      const state = await collection.findOne({ _id });
+      if (!canRead(state, principal, epoch) || (state.snapshot && state.snapshot.kind !== "speech")) return null;
+      const segments = state.snapshot?.segments ?? [];
+      const existing = segments.find(segment => segment.speakerId === principal.accountId &&
+        segment.streamId === streamId && segment.ordinal === ordinal);
+      if (existing) return existing.text === utterance
+        ? { revision: existing.addedInRevision, segmentId: existing.segmentId } : null;
+      if (segments.length >= 80) return null;
+      const revision = (state.snapshot?.revision ?? -1) + 1;
+      const segment = { segmentId: randomUUID(), speakerId: principal.accountId, streamId, ordinal,
+        text: utterance, receivedAt: new Date().toISOString(), addedInRevision: revision };
+      const next = { ...state, version: state.version + 1,
+        snapshot: { kind: "speech", revision, segments: [...segments, segment] } };
+      if ((await collection.replaceOne({ _id, version: state.version }, next)).modifiedCount === 1) {
+        return { revision, segmentId: segment.segmentId };
+      }
     }
     throw Error("consent_contention");
   }
@@ -97,5 +126,5 @@ export function createConsentLedger(collection) {
     return { revision, segments: state.snapshot.segments.map(segment => ({ ...segment })) };
   }
 
-  return { setRoom, setConsent, authorize, ingest, readRevision };
+  return { setRoom, setConsent, authorize, ingest, appendSpeech, readRevision };
 }
