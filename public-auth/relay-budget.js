@@ -6,11 +6,12 @@
 export function createRelayBudget({
   isInvited, readUsage, issue, ledger, now = Date.now,
   ttlMs = 60 * 60 * 1000, headroomBytes, reservationBytes, maxActive = 2,
-  issueWindowMs = 60_000,
+  issueWindowMs = 60_000, allowProviderManagedQuota=false,
 }) {
   if (![isInvited, readUsage, issue].every(fn => typeof fn === "function")
       || ![ttlMs, headroomBytes, reservationBytes, maxActive, issueWindowMs].every(n => Number.isSafeInteger(n) && n > 0)
       || maxActive > 100 || ttlMs + issueWindowMs > 86_400_000
+      || (allowProviderManagedQuota && !ledger)
       || (ledger && typeof ledger.reserve !== "function")) {
     throw new TypeError("Invalid relay budget configuration");
   }
@@ -38,11 +39,12 @@ export function createRelayBudget({
       }
       if (!ledger && active.size >= maxActive) return fail(429, "beta_at_capacity");
       const usage = await readUsage();
+      const providerManaged=allowProviderManagedQuota===true && usage?.providerManagedQuota===true;
       if (usage?.hardCapVerified !== true
-          || !Number.isSafeInteger(usage?.availableBytes) || usage.availableBytes < 0) {
+          || (!providerManaged && (!Number.isSafeInteger(usage?.availableBytes) || usage.availableBytes < 0))) {
         return fail(503, "relay_unavailable");
       }
-      const affordable = Math.floor((usage.availableBytes - headroomBytes) / reservationBytes);
+      const affordable = providerManaged ? maxActive : Math.floor((usage.availableBytes - headroomBytes) / reservationBytes);
       if (affordable < (ledger ? 1 : active.size + 1)) {
         return fail(503, "beta_data_limit");
       }

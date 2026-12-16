@@ -1,14 +1,14 @@
 import { createRelayBudget } from "./relay-budget.js";
-import { createPublicBaton } from "./public-baton.js";
+import { createPublicBaton, createProviderCappedPublicBaton } from "./public-baton.js";
 
 const LEASE_MS = 10 * 60_000;
 const PUBLIC_BUDGET_ID = "videomeet-public-pilot";
 
-export function createPublicCallPilot({ provider, ledger, now = Date.now }) {
+export function createPublicCallPilot({ provider, ledger, now = Date.now, allowProviderManagedQuota=false }) {
   if (!ledger || typeof ledger.reserve !== "function") throw Error("A durable public relay ledger is required");
   const users = new Map();
   const budget = createRelayBudget({
-    ...provider, ledger, now, isInvited: async () => true,
+    ...provider, ledger, now, allowProviderManagedQuota, isInvited: async () => true,
     ttlMs: LEASE_MS, headroomBytes: 50_000_000, reservationBytes: 50_000_000, maxActive: 2,
   });
   const activeLeaseExpiresAt = userId => {
@@ -46,17 +46,24 @@ export async function configurePublicCallPilot({env, config, authStore, now = Da
   }
   const verifiedActiveCutoff = env.VIDEOMEET_PUBLIC_RELAY_ACTIVE_CUTOFF_VERIFIED === "true";
   if (env.VIDEOMEET_PUBLIC_RELAY_PROVIDER !== "baton") throw Error("Select the independently verified public Baton relay");
-  const provider = createPublicBaton({
+  const settings={
     now,
-      project:env.VIDEOMEET_PUBLIC_RELAY_BATON_PROJECT,
-      secret:env.VIDEOMEET_PUBLIC_RELAY_BATON_SECRET,
-      approvedPublicNoCard:env.VIDEOMEET_PUBLIC_RELAY_BATON_APPROVED_PUBLIC_NOCARD === "true",
-      verifiedLiveStop:verifiedActiveCutoff,
-      snapshot:JSON.parse(env.VIDEOMEET_PUBLIC_RELAY_BATON_SNAPSHOT ?? "null"),
-    });
-  const usage = await provider.readUsage();
-  if (usage.hardCapVerified !== true || usage.availableBytes < 150_000_000) {
+    project:env.VIDEOMEET_PUBLIC_RELAY_BATON_PROJECT, secret:env.VIDEOMEET_PUBLIC_RELAY_BATON_SECRET,
+    approvedPublicNoCard:env.VIDEOMEET_PUBLIC_RELAY_BATON_APPROVED_PUBLIC_NOCARD==="true",
+    verifiedLiveStop:verifiedActiveCutoff,
+  };
+  const mode=env.VIDEOMEET_PUBLIC_RELAY_BATON_MODE;
+  const allowProviderManagedQuota=mode==="provider-capped";
+  if (mode && !allowProviderManagedQuota && mode!=="observed-window") throw Error("Unrecognized public relay mode");
+  if (allowProviderManagedQuota && env.VIDEOMEET_PUBLIC_RELAY_BATON_SNAPSHOT) throw Error("Select exactly one provider quota mode");
+  const provider=allowProviderManagedQuota ? createProviderCappedPublicBaton({
+    ...settings,verifiedNoChargeHardCap:env.VIDEOMEET_PUBLIC_RELAY_BATON_NO_CHARGE_HARD_CAP_VERIFIED==="true",
+    verifiedUntil:Date.parse(env.VIDEOMEET_PUBLIC_RELAY_BATON_VERIFIED_UNTIL),
+  }) : createPublicBaton({...settings,snapshot:JSON.parse(env.VIDEOMEET_PUBLIC_RELAY_BATON_SNAPSHOT ?? "null")});
+  const usage=await provider.readUsage();
+  if (usage.hardCapVerified!==true || (allowProviderManagedQuota
+      ? usage.providerManagedQuota!==true : usage.availableBytes<150_000_000)) {
     throw Error("Public relay cannot safely admit two participants");
   }
-  return createPublicCallPilot({provider, now, ledger: await authStore.openPublicRelayLedger(PUBLIC_BUDGET_ID)});
+  return createPublicCallPilot({provider, now, allowProviderManagedQuota, ledger: await authStore.openPublicRelayLedger(PUBLIC_BUDGET_ID)});
 }
