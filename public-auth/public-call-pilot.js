@@ -11,12 +11,15 @@ export function createPublicCallPilot({ provider, ledger, now = Date.now }) {
     ...provider, ledger, now, isInvited: async () => true,
     ttlMs: LEASE_MS, headroomBytes: 50_000_000, reservationBytes: 50_000_000, maxActive: 2,
   });
+  const activeLeaseExpiresAt = userId => {
+    const lease = users.get(userId);
+    const time = now();
+    return lease && lease.readyAt <= time && lease.expiresAt > time ? lease.expiresAt : null;
+  };
   return {
     isAvailable: provider.isAvailable ?? (() => true),
-    canSignal(userId) {
-      const lease = users.get(userId);
-      return Boolean(lease && lease.readyAt <= now() && lease.expiresAt > now());
-    },
+    activeLeaseExpiresAt,
+    canSignal: userId => activeLeaseExpiresAt(userId) !== null,
     async checkout(user, {consented = false} = {}) {
       if (!user?.id) return {status: 401, code: "sign_in_required"};
       if (!consented) return {status: 403, code: "live_consent_required"};

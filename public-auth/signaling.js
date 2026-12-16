@@ -1,14 +1,33 @@
-export function registerCallSignaling(io, { isEligible = () => true, offerTimeoutMs = 65_000 } = {}) {
+export function registerCallSignaling(io, {
+  isEligible = () => true, getSharedDeadline = () => undefined, now = Date.now, offerTimeoutMs = 65_000,
+} = {}) {
   const bySocket = new Map();
+
+  function finish(call, reason) {
+    if (bySocket.get(call.caller) !== call || bySocket.get(call.callee) !== call) return;
+    clearTimeout(call.offerTimer);
+    clearTimeout(call.deadlineTimer);
+    bySocket.delete(call.caller);
+    bySocket.delete(call.callee);
+    const payload = { callId: call.id, ...(reason && { reason }) };
+    io.to(call.caller).emit("callended", payload);
+    io.to(call.callee).emit("callended", payload);
+  }
 
   function end(socket, callId) {
     const call = bySocket.get(socket.id);
-    if (!call || call.id !== callId) return;
-    clearTimeout(call.timer);
-    bySocket.delete(call.caller);
-    bySocket.delete(call.callee);
-    io.to(call.caller).emit("callended", { callId });
-    io.to(call.callee).emit("callended", { callId });
+    if (call && call.id === callId) finish(call, expired(call) ? "expired" : undefined);
+  }
+
+  const expired = call => call.expiresAt !== undefined && call.expiresAt <= now();
+  function startDeadlineTimer(call) {
+    if (call.expiresAt === undefined) return;
+    call.deadlineTimer = setTimeout(() => {
+      if (bySocket.get(call.caller) !== call) return;
+      if (expired(call)) finish(call, "expired");
+      else startDeadlineTimer(call); // Wall clock adjustments must not end calls early.
+    }, Math.max(0, Math.min(2_147_483_647, call.expiresAt - now())));
+    call.deadlineTimer.unref?.();
   }
 
   io.on("connection", (socket) => {
@@ -28,25 +47,35 @@ export function registerCallSignaling(io, { isEligible = () => true, offerTimeou
         reply({ ok: false });
         return;
       }
-      const call = { id: callId, caller: socket.id, callee: userToCall, answered: false };
-      call.timer = setTimeout(() => end(socket, callId), offerTimeoutMs);
-      call.timer.unref();
+      const expiresAt = getSharedDeadline(socket, recipient);
+      if (expiresAt !== undefined && (!Number.isSafeInteger(expiresAt) || expiresAt <= now())) {
+        reply({ ok: false });
+        return;
+      }
+      const call = { id: callId, caller: socket.id, callee: userToCall, answered: false, expiresAt };
+      const deadline = expiresAt === undefined ? {} : { expiresAt };
+      call.offerTimer = setTimeout(() => finish(call, expired(call) ? "expired" : undefined), offerTimeoutMs);
+      call.offerTimer.unref?.();
       bySocket.set(call.caller, call);
       bySocket.set(call.callee, call);
+      startDeadlineTimer(call);
       io.to(call.callee).emit("calluser", {
         callId, signal: signalData, from: call.caller,
-        name: typeof name === "string" ? name.slice(0, 100) : "",
+        name: typeof name === "string" ? name.slice(0, 100) : "", ...deadline,
       });
-      reply({ ok: true });
+      reply({ ok: true, ...deadline });
     });
 
     socket.on("answercall", (data) => {
       const call = bySocket.get(socket.id);
       if (!call || call.callee !== socket.id || data?.callId !== call.id ||
           !data.signal || call.answered) return;
+      if (expired(call)) { finish(call, "expired"); return; }
       call.answered = true;
-      clearTimeout(call.timer);
-      io.to(call.caller).emit("callaccepted", { callId: call.id, signal: data.signal });
+      clearTimeout(call.offerTimer);
+      io.to(call.caller).emit("callaccepted", {
+        callId: call.id, signal: data.signal, ...(call.expiresAt !== undefined && { expiresAt: call.expiresAt }),
+      });
     });
   });
 }

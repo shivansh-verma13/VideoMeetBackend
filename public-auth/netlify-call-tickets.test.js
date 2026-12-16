@@ -92,13 +92,14 @@ test("signed Netlify-only consent; cookie-free direct websocket; two-way fiction
   assert.equal((await post("socket-ticket",{...cookie(0),...consent})).status,403);
   assert.equal((await post("socket-ticket",{...proxyHeaders,...cookie(0)})).status,403);
   assert.equal((await post("socket-ticket",{...proxyHeaders,...cookie(0),...consent})).status,403);
-  const proofs=[], turnUsers=[];
+  const proofs=[], turnUsers=[], leaseEnds=[];
   // Opt-in paired source smoke: adapt the local signed proxy fixture at the
   // transport boundary, but execute the actual frontend validator/client.
   const browserFixture=process.env.VIDEOMEET_LOCAL_FRONTEND_CALL_CLIENT;
   const browserClient=browserFixture ? (await import("data:text/javascript;base64,"+
     (await readFile(browserFixture)).toString("base64"))).createPublicCallClient : null;
   for(const i of [0,1]){
+    if (i===1) clock+=5000; // Stagger actual leases: the first seat expires sooner.
     if (browserClient) {
       const client=browserClient((url,options)=>{
         assert.match(url,/^\/videomeet\/(?:relay|socket-ticket)$/);
@@ -109,11 +110,13 @@ test("signed Netlify-only consent; cookie-free direct websocket; two-way fiction
       },()=>clock);
       const relay=await client.prepareRelay();
       turnUsers.push(relay.relayConfig.iceServers[0].username);
+      leaseEnds.push(relay.expiresAt);
       proofs.push(await client.getSocketTicket());
     } else {
       const relay=await post("relay",{...proxyHeaders,...cookie(i),...consent});
       assert.equal(relay.status,200);
-      const {relayConfig}=await relay.json();
+      const {relayConfig,expiresAt}=await relay.json();
+      leaseEnds.push(expiresAt);
       assert.equal(relayConfig.iceTransportPolicy,"relay");
       turnUsers.push(relayConfig.iceServers[0].username);
       const proof=await post("socket-ticket",{...proxyHeaders,...cookie(i),...consent});
@@ -122,6 +125,7 @@ test("signed Netlify-only consent; cookie-free direct websocket; two-way fiction
     }
   }
   assert.notEqual(turnUsers[0],turnUsers[1]);
+  assert.ok(Number.isSafeInteger(leaseEnds[0]) && leaseEnds[0]<leaseEnds[1]);
   const third=await post("relay",{...proxyHeaders,...cookie(2),...consent});
   assert.equal(third.status,429);
   assert.equal((await third.json()).code,"pilot_at_capacity");
@@ -138,10 +142,14 @@ test("signed Netlify-only consent; cookie-free direct websocket; two-way fiction
   const replay=client(proofs[0]);const replayDenied=on(replay,"connect_error");replay.connect();await replayDenied;
   async function call(caller,callee,callId){
     const offered=on(callee,"calluser");
-    const ok=await caller.timeout(1500).emitWithAck("calluser",{userToCall:callee.id,signalData:{type:"offer"},callId});
-    assert.deepEqual(ok,{ok:true});assert.equal((await offered)[0].callId,callId);
+    const ok=await caller.timeout(1500).emitWithAck("calluser",{userToCall:callee.id,signalData:{type:"offer"},callId,
+      expiresAt:leaseEnds[1]+1000});
+    assert.deepEqual(ok,{ok:true,expiresAt:leaseEnds[0]});
+    const [notice]=await offered;
+    assert.equal(notice.callId,callId);assert.equal(notice.expiresAt,leaseEnds[0]);
     const accepted=on(caller,"callaccepted");
-    callee.emit("answercall",{callId,signal:{type:"answer"}}); await accepted;
+    callee.emit("answercall",{callId,signal:{type:"answer"},expiresAt:leaseEnds[1]+2000});
+    assert.deepEqual((await accepted)[0],{callId,signal:{type:"answer"},expiresAt:leaseEnds[0]});
     const ended=on(callee,"callended");caller.emit("endcall",{callId});await ended;
   }
   await call(a,b,"fixture1");await call(b,a,"fixture2");
