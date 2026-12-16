@@ -1,3 +1,5 @@
+import { createSpeechCitedAnswer } from "./speech-cited-answer.mjs";
+
 const id = value => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
 const keys = (value, names) => value && typeof value === "object" && !Array.isArray(value) &&
   Object.keys(value).length === names.length && names.every(name => Object.hasOwn(value, name));
@@ -10,6 +12,7 @@ export function createStagingSpeechHandlers({
   if (enabled !== true || fictionalOnly !== true) return null;
   if (![sameOrigin, sessionUser, resolveCurrent, ledger?.appendSpeech, ledger?.readRevision]
       .every(fn => typeof fn === "function")) throw Error("Verified staging speech dependencies required");
+  const composeAnswer = createSpeechCitedAnswer(ledger);
   function wrap(names, operation) {
     return async (req, res) => {
       res.setHeader("Cache-Control", "no-store");
@@ -45,6 +48,15 @@ export function createStagingSpeechHandlers({
       if (!id(streamId) || !Number.isSafeInteger(ordinal) || ordinal < 0 || ordinal > 999 ||
           typeof text !== "string" || !text.trim() || text.length > 1000) return false;
       return ledger.appendSpeech(principal, { roomId, epoch, streamId, ordinal, text });
+    }),
+    answer: wrap(["roomId", "epoch", "revision", "question"], async (body, principal) => {
+      const { roomId, epoch, revision, question } = body;
+      if (!Number.isSafeInteger(revision) || revision < 0 ||
+          typeof question !== "string" || !question.trim() || question.length > 250) return false;
+      const refs = { roomId, epoch, revision };
+      if (!await ledger.readRevision(principal, refs)) return null;
+      const result = await composeAnswer(principal, refs, question);
+      return await ledger.readRevision(principal, refs) ? result : null;
     }),
     read: wrap(["roomId", "epoch", "revision"], async (body, principal) => {
       if (!Number.isSafeInteger(body.revision) || body.revision < 0) return false;

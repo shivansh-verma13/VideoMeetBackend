@@ -195,6 +195,7 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     const parseSpeech = express.json({ limit: "8kb" });
     app.post("/meeting-ai/speech/segments", requireLocalOrigin, parseSpeech, speech.append);
     app.post("/meeting-ai/speech/revision", requireLocalOrigin, parseSpeech, speech.read);
+    app.post("/meeting-ai/speech/answer", requireLocalOrigin, parseSpeech, speech.answer);
   }
   app.use("/auth", users);
   if (root) {

@@ -267,6 +267,7 @@ test("loopback speech is off by default and answers only for opted-in actual cal
   });
   const disabled = await testServer(t);
   assert.equal((await fetch(disabled.origin + "/meeting-ai/speech/segments", {method:"POST"})).status, 404);
+  assert.equal((await fetch(disabled.origin + "/meeting-ai/speech/answer", {method:"POST"})).status, 404);
   assert.throws(() => createVideoMeetServer({}, { loopbackSpeechLedger: ledger }), /isolated loopback/);
   const verified = createVerifiedCallConsent({ ledger, async findVerifiedScope(accountIds) {
     return { tenantId:"fixture", accountIds, fictional:true };
@@ -374,11 +375,30 @@ test("loopback speech is off by default and answers only for opted-in actual cal
   const query={roomId,epoch,revision};
   assert.deepEqual(await (await post("revision",bCookie,query)).json(),
     {revision,segments:[{segmentId,text:payload.text}]});
+  const question={...query,question:"When is the fictional launch?"};
+  assert.equal((await post("answer",aCookie,question,"https://unrelated.invalid")).status,403);
+  assert.equal((await post("answer",eCookie,question)).status,404);
+  assert.equal((await post("answer",aCookie,{...question,revision:revision+1})).status,404);
+  assert.equal((await post("answer",aCookie,{...question,question:"x".repeat(251)})).status,400);
+  const answerResponse=await post("answer",bCookie,question);
+  assert.equal(answerResponse.status,200);
+  assert.equal(answerResponse.headers.get("Cache-Control"),"no-store");
+  const answer=await answerResponse.json();
+  assert.equal(answer.status,"cited_excerpts");
+  assert.equal(answer.body[0].text,payload.text);
+  assert.deepEqual(answer.evidence[0].ref,{type:"meetingSegment",meetingId:roomId,generation:epoch,revision,segmentId});
+  assert.deepEqual(answer.actions,[]);
+  assert.equal(answer.saved,false);
+  const unrelated=await (await post("answer",aCookie,{...question,question:"Who owns payroll?"})).json();
+  assert.equal(unrelated.status,"no_answer");
+  assert.deepEqual(unrelated.evidence,[]);
   assert.equal(await verified.setConsent(trustedCall,b,false),true);
+  assert.equal((await post("answer",aCookie,question)).status,404);
   await checkRevokedClient?.();
   assert.equal((await post("revision",aCookie,query)).status,404);
   const ended=next(callee,"callended");
   caller.emit("endcall",{callId:"fictional-speech-call"});
   await ended;
   assert.equal((await post("segments",aCookie,payload)).status,404);
+  assert.equal((await post("answer",aCookie,question)).status,404);
 });
