@@ -74,3 +74,51 @@ test("an unanswered call expires and both clients can dial again", async () => {
   assert.equal(await offer(b, a, "new-call"), true);
   b.send("endcall", { callId: "new-call" });
 });
+
+test("shorter server lease governs both users, outlives the offer timer, and ends an idle accepted call once", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10_000 });
+  const leases = new Map([["a", 11_000], ["b", 10_600], ["c", null]]);
+  const { a, b, c } = fixture({ now: Date.now, offerTimeoutMs: 200,
+    getSharedDeadline: (caller, callee) => {
+      const left = leases.get(caller.id), right = leases.get(callee.id);
+      return left && right ? Math.min(left, right) : null;
+    },
+  });
+  assert.equal(await offer(c, a, "missing"), false);
+  let ack;
+  await a.send("calluser", { userToCall:b.id, callId:"bounded", signalData:{type:"offer"}, expiresAt:90_000 },
+    payload => { ack = payload; });
+  assert.deepEqual(ack, {ok:true, expiresAt:10_600});
+  assert.equal(b.events.find(([name]) => name === "calluser")[1].expiresAt, 10_600);
+  b.send("answercall", {callId:"bounded", signal:{type:"answer"}, expiresAt:95_000});
+  assert.deepEqual(a.events.find(([name]) => name === "callaccepted")[1], {
+    callId:"bounded", signal:{type:"answer"}, expiresAt:10_600,
+  });
+  leases.set("b", 15_000); // Recheckout never extends a call already in progress.
+  t.mock.timers.tick(599);
+  assert.equal(a.count("callended"), 0);
+  assert.equal(b.count("callended"), 0);
+  t.mock.timers.tick(1);
+  for (const client of [a, b]) {
+    assert.deepEqual(client.events.filter(([name]) => name === "callended"),
+      [["callended", { callId:"bounded", reason:"expired" }]]);
+  }
+  b.send("answercall", {callId:"bounded", signal:{type:"answer"}});
+  b.send("endcall", {callId:"bounded"});
+  assert.equal(a.count("callaccepted"), 1);
+  assert.equal(await offer(b, a, "fresh"), true);
+  b.send("endcall", {callId:"fresh"});
+  t.mock.timers.tick(800);
+  assert.deepEqual(a.events.at(-1), ["callended", {callId:"fresh"}]);
+});
+
+test("an answer at the shared expiry is refused even before the scheduled timeout callback", async () => {
+  let clock = 10_000;
+  const { a, b } = fixture({ now: () => clock, getSharedDeadline: () => 10_500 });
+  assert.equal(await offer(a, b, "too-late"), true);
+  clock = 10_500;
+  b.send("answercall", {callId:"too-late", signal:{type:"answer"}});
+  assert.equal(a.count("callaccepted"), 0);
+  assert.deepEqual(a.events.at(-1), ["callended", {callId:"too-late",reason:"expired"}]);
+  assert.equal(await offer(a, b, "expired-lease"), false);
+});

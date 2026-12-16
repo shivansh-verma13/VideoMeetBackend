@@ -199,7 +199,19 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
       socket.disconnect(true);
     });
   });
-  registerCallSignaling(io, { isEligible });
+  registerCallSignaling(io, {
+    isEligible, now,
+    getSharedDeadline(caller, callee) {
+      const from = directBindings.get(caller);
+      const to = directBindings.get(callee);
+      if (!from && !to) return undefined; // Existing private/local protocol has no deadline.
+      if (!from || !to || typeof publicPilot?.activeLeaseExpiresAt !== "function") return null;
+      const callerExpiry = publicPilot.activeLeaseExpiresAt(from.userId);
+      const calleeExpiry = publicPilot.activeLeaseExpiresAt(to.userId);
+      return Number.isSafeInteger(callerExpiry) && Number.isSafeInteger(calleeExpiry)
+        ? Math.min(callerExpiry, calleeExpiry) : null;
+    },
+  });
   let sweeping = false;
   const sweep = setInterval(async () => {
     if (sweeping) return;
