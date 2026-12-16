@@ -124,3 +124,35 @@ test('speech append is consent-bound, idempotent and cannot be replaced by bulk 
   assert.equal(await ledger.readRevision(host, { roomId, epoch, revision: 1 }), null);
   assert.equal(doc.snapshot, null);
 });
+
+test('a captured fictional utterance can be cited only at its current consent revision', async () => {
+  const { createSpeechCitedAnswer } = await import("./speech-cited-answer.mjs");
+  let doc;
+  const ledger = createConsentLedger({
+    findOne: async ({ _id }) => doc?._id === _id ? structuredClone(doc) : null,
+    insertOne: async (next) => { doc = structuredClone(next); },
+    replaceOne: async ({ version }, next) => {
+      if (doc.version !== version) return { modifiedCount: 0 };
+      doc = structuredClone(next);
+      return { modifiedCount: 1 };
+    },
+  });
+  const host = { tenantId: "fictional", accountId: "host" };
+  const guest = { ...host, accountId: "guest" };
+  const roomId = "fictional-call";
+  const epoch = await ledger.setRoom({ tenantId: host.tenantId, roomId, roster: ["host", "guest"], rosterSequence: 1 });
+  for (const p of [host, guest]) await ledger.setConsent(p, { roomId, epoch, granted: true });
+  const text = "The fictional moon sail launch is Thursday.";
+  const { revision, segmentId } = await ledger.appendSpeech(guest, { roomId, epoch, streamId: "fixture", ordinal: 0, text });
+  const context = { roomId, epoch, revision };
+  const answer = createSpeechCitedAnswer(ledger);
+  const question = "When is the moon sail launch?";
+  const result = await answer(host, context, question);
+  assert.equal(result.status, "cited_excerpts");
+  assert.equal(result.body[0].text, text);
+  assert.equal(result.evidence[0].ref.segmentId, segmentId);
+  assert.equal((await answer({ ...host, accountId: "outsider" }, context, question)).status, "no_answer");
+  assert.equal((await answer(host, context, "What was the price of the telescope?")).status, "no_answer");
+  await ledger.setConsent(guest, { roomId, epoch, granted: false });
+  assert.equal((await answer(host, context, question)).status, "no_answer");
+});
