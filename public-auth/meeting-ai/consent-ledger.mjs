@@ -61,6 +61,13 @@ export function createConsentLedger(collection, { now = Date.now } = {}) {
     return !!state && state.epoch === epoch && state.roster.includes(principal.accountId) &&
       recordingAllowed(state);
   }
+  async function readConsent(principal, roomId) {
+    if (!id(principal?.tenantId) || !id(principal?.accountId) || !id(roomId)) return null;
+    const state = await collection.findOne({ _id: key(principal.tenantId, roomId) });
+    if (!state?.active || !state.roster.includes(principal.accountId)) return null;
+    return { epoch: state.epoch, granted: state.granted.includes(principal.accountId),
+      consented: recordingAllowed(state) };
+  }
   // Both consent and the transcript snapshot use the same atomic version check.
   // Only the authenticated, consent-aware transcript pipeline may call ingest.
   const canRead = (state, principal, epoch) => !!state && state.epoch === epoch &&
@@ -187,5 +194,5 @@ export function createConsentLedger(collection, { now = Date.now } = {}) {
     return { revision, segments: state.snapshot.segments.map(segment => ({ ...segment })) };
   }
 
-  return { setRoom, setConsent, authorize, ingest, appendSpeech, readRevision, allowPostCallRecap, finishForPostCallRecap, readFinalizedSpeech, withdrawPostCallRecap };
+  return { setRoom, setConsent, authorize, readConsent, ingest, appendSpeech, readRevision, allowPostCallRecap, finishForPostCallRecap, readFinalizedSpeech, withdrawPostCallRecap };
 }

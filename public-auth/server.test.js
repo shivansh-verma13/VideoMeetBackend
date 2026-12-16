@@ -272,13 +272,12 @@ test("loopback speech is off by default and answers only for opted-in actual cal
   const verified = createVerifiedCallConsent({ ledger, async findVerifiedScope(accountIds) {
     return { tenantId:"fixture", accountIds, fictional:true };
   } });
-  let trustedCall, published;
+  let published;
   const scopeReady = new Promise(resolve => { published = resolve; });
   const server = await testServer(t, {loopbackSpeechLedger:ledger, verifiedCallConsent:{
     ...verified,
     async answered(call,...participants) {
       const result=await verified.answered(call,...participants);
-      trustedCall=call;
       published(result);
       return result;
     },
@@ -286,22 +285,36 @@ test("loopback speech is off by default and answers only for opted-in actual cal
   const aCookie=await server.signup("speech-host");
   const bCookie=await server.signup("speech-guest");
   const eCookie=await server.signup("speech-outsider");
-  const principal=async cookie=>({tenantId:"fixture",accountId:
-    (await (await server.auth("session",{cookie,method:"GET"})).json()).user.id});
-  const a=await principal(aCookie),b=await principal(bCookie);
   const caller=server.client(aCookie),callee=server.client(bCookie);
   await Promise.all([open(caller),open(callee)]);
   await offered(caller,callee,"fictional-speech-call");
   const {roomId}=await scopeReady;
-  const {epoch}=verified.resolveCurrentFictional({roomId,accountId:a.accountId});
   const post=(path,cookie,data,origin=server.origin)=>fetch(server.origin+"/meeting-ai/speech/"+path,{
     method:"POST",headers:{Cookie:cookie,Origin:origin,"Content-Type":"application/json"},body:JSON.stringify(data),
   });
+  assert.equal((await post("scope",eCookie,{})).status,404);
+  assert.equal((await post("scope",aCookie,{},"https://unrelated.invalid")).status,403);
+  assert.equal((await post("scope",aCookie,{roomId})).status,400);
+  const scope = async cookie => {
+    const response=await post("scope",cookie,{});
+    assert.equal(response.status,200);
+    assert.equal(response.headers.get("Cache-Control"),"no-store");
+    return response.json();
+  };
+  const initial=await scope(aCookie), {epoch}=initial;
+  assert.deepEqual(initial,{roomId,epoch,fictional:true,granted:false,consented:false});
+  const consent = (cookie, expected, granted) => post("consent",cookie,{
+    roomId:expected.roomId,epoch:expected.epoch,granted,
+  });
+  assert.equal((await consent(eCookie,initial,true)).status,404);
   const payload={roomId,epoch,streamId:"fixture",ordinal:0,text:"The fictional launch moves to Thursday."};
   assert.equal((await post("segments",aCookie,payload,"https://unrelated.invalid")).status,403);
   assert.equal((await post("segments",aCookie,payload)).status,404);
-  assert.equal(await verified.setConsent(trustedCall,a,true),true);
-  assert.equal(await verified.setConsent(trustedCall,b,true),true);
+  assert.deepEqual(await (await consent(aCookie,initial,true)).json(),
+    {...initial,granted:true});
+  assert.deepEqual(await scope(bCookie),initial);
+  assert.deepEqual(await (await consent(bCookie,initial,true)).json(),
+    {...initial,granted:true,consented:true});
   assert.equal((await post("segments",eCookie,payload)).status,404);
   let result, checkRevokedClient, questionClient;
   if (bridgeDir) {
@@ -401,14 +414,25 @@ test("loopback speech is off by default and answers only for opted-in actual cal
   const unrelated=await (await post("answer",aCookie,{...question,question:"Who owns payroll?"})).json();
   assert.equal(unrelated.status,"no_answer");
   assert.deepEqual(unrelated.evidence,[]);
-  assert.equal(await verified.setConsent(trustedCall,b,false),true);
+  const revoked=await (await consent(bCookie,initial,false)).json();
+  assert.notEqual(revoked.epoch,initial.epoch);
+  assert.deepEqual(await scope(aCookie),revoked);
+  assert.equal(revoked.granted,false);
+  assert.equal(revoked.consented,false);
+  assert.equal((await consent(aCookie,initial,true)).status,404);
   assert.equal((await post("answer",aCookie,question)).status,404);
   if (questionClient) assert.equal(await questionClient.ask(question),null);
   await checkRevokedClient?.();
   assert.equal((await post("revision",aCookie,query)).status,404);
+  assert.equal((await consent(aCookie,revoked,true)).status,200);
+  assert.equal((await consent(bCookie,revoked,true)).status,200);
+  assert.equal((await scope(aCookie)).consented,true);
+  assert.equal((await post("answer",aCookie,{...question,epoch:revoked.epoch})).status,404);
+  assert.equal((await post("segments",aCookie,{...payload,epoch:revoked.epoch})).status,200);
   const ended=next(callee,"callended");
   caller.emit("endcall",{callId:"fictional-speech-call"});
   await ended;
   assert.equal((await post("segments",aCookie,payload)).status,404);
   assert.equal((await post("answer",aCookie,question)).status,404);
+  assert.equal((await post("scope",aCookie,{})).status,404);
 });

@@ -65,5 +65,39 @@ export function createVerifiedCallConsent({ledger, findVerifiedScope}) {
     }
     return null;
   }
-  return {answered,ended,authorize,setConsent,read,resolveCurrentFictional};
+  // Browser-facing rehearsal only. The session user determines the scope;
+  // there is no room selector or client-supplied tenant or participant list.
+  async function fictionalStatus(accountId) {
+    if (!id(accountId)) return null;
+    const current = () => [...live.entries()].filter(([, entry]) =>
+      entry.epoch && entry.fictional && entry.accounts.includes(accountId));
+    const matches = current();
+    if (matches.length !== 1) return null;
+    const [call, entry] = matches[0];
+    const principal = { tenantId: entry.tenantId, accountId };
+    const status = await ledger.readConsent(principal, entry.roomId);
+    const active = current();
+    if (!status || active.length !== 1 || active[0][0] !== call || active[0][1] !== entry) return null;
+    return { entry, principal, status };
+  }
+  async function fictionalControl({ accountId, expected, granted } = {}) {
+    const state = await fictionalStatus(accountId);
+    if (!state) return null;
+    if (expected) {
+      if (expected.roomId !== state.entry.roomId || expected.epoch !== state.status.epoch ||
+          typeof granted !== "boolean") return null;
+      const ok = await ledger.setConsent(state.principal, { ...expected, granted });
+      if (!ok) return null;
+    }
+    const latest = expected ? await fictionalStatus(accountId) : state;
+    if (!latest || latest.entry !== state.entry) return null;
+    return { roomId: latest.entry.roomId, ...latest.status, fictional: true };
+  }
+  async function resolveFictionalBrowserScope({ accountId, roomId } = {}) {
+    const state = await fictionalStatus(accountId);
+    if (!state || state.entry.roomId !== roomId) return null;
+    return { tenantId:state.entry.tenantId, roomId, epoch:state.status.epoch,
+      roster:[...state.entry.accounts], fictional:true };
+  }
+  return {answered,ended,authorize,setConsent,read,resolveCurrentFictional,fictionalControl,resolveFictionalBrowserScope};
 }

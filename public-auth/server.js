@@ -51,7 +51,8 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   if (loopbackSpeechLedger !== undefined && (
     !auth?.dbPath || auth.secure || auth.mongoUri || new URL(auth.origin).hostname !== "127.0.0.1" ||
     netlifyProxy || netlifyCallPilot || relayBudget || betaCanSignal || hostedAI || pilot ||
-    typeof verifiedCallConsent?.resolveCurrentFictional !== "function"
+    typeof verifiedCallConsent?.resolveFictionalBrowserScope !== "function" ||
+    typeof verifiedCallConsent?.fictionalControl !== "function"
   )) {
     throw new Error("Speech rehearsal requires isolated loopback authentication and verified fictional signaling.");
   }
@@ -186,13 +187,32 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
       req.socket.remoteAddress === "127.0.0.1" && sameOrigin(req, strict);
     const speech = createStagingSpeechHandlers({
       enabled: true, fictionalOnly: true, sameOrigin: isLocalOrigin, sessionUser,
-      resolveCurrent: verifiedCallConsent.resolveCurrentFictional, ledger: loopbackSpeechLedger,
+      resolveCurrent: verifiedCallConsent.resolveFictionalBrowserScope, ledger: loopbackSpeechLedger,
     });
     const requireLocalOrigin = (req, res, next) => {
       res.set("Cache-Control", "no-store");
       return isLocalOrigin(req, true) ? next() : res.status(403).json({code:"forbidden"});
     };
     const parseSpeech = express.json({ limit: "8kb" });
+    const control = change => async (req, res) => {
+      try {
+        const user = await sessionUser(req);
+        if (!user) return res.status(401).json({code:"authentication_required"});
+        const body = req.body;
+        if (!body || typeof body !== "object" || Array.isArray(body) ||
+            Object.keys(body).length !== (change ? 3 : 0) ||
+            (change && (typeof body.roomId !== "string" || typeof body.epoch !== "string" ||
+              typeof body.granted !== "boolean"))) return res.status(400).json({code:"invalid_input"});
+        const state = await verifiedCallConsent.fictionalControl({
+          accountId:user.id, ...(change && {expected:{roomId:body.roomId,epoch:body.epoch},granted:body.granted}),
+        });
+        return state ? res.json(state) : res.status(404).json({code:"speech_unavailable"});
+      } catch {
+        return res.status(503).json({code:"speech_unavailable"});
+      }
+    };
+    app.post("/meeting-ai/speech/scope", requireLocalOrigin, parseSpeech, control(false));
+    app.post("/meeting-ai/speech/consent", requireLocalOrigin, parseSpeech, control(true));
     app.post("/meeting-ai/speech/segments", requireLocalOrigin, parseSpeech, speech.append);
     app.post("/meeting-ai/speech/revision", requireLocalOrigin, parseSpeech, speech.read);
     app.post("/meeting-ai/speech/answer", requireLocalOrigin, parseSpeech, speech.answer);
