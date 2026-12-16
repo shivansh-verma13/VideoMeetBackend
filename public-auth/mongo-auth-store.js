@@ -48,6 +48,16 @@ export async function openMongoAuthStore(uri, {mode = "staging"} = {}) {
     const sessionFilter = (key, now) => ({ _id: key, expires: { $gt: new Date(now) } });
 
     return {
+      async openPublicRelayLedger(id) {
+        if (mode!=="public") throw Error("Only public account storage can manage the public relay budget.");
+        const {openRelayLedger}=await import("./relay-ledger.js");
+        return openRelayLedger(db.collection("public_relay_budget"),id);
+      },
+      async openPublicSocketTicketStore() {
+        if (mode!=="public") throw Error("Only public account storage can manage public socket tickets.");
+        const {openNetlifyTicketStore}=await import("./netlify-call-tickets.js");
+        return openNetlifyTicketStore(db.collection("public_socket_tickets"));
+      },
       async openBetaLedger(id) {
         if (mode !== "staging") throw new Error("Public accounts cannot open the private relay ledger.");
         const { openRelayLedger } = await import("./relay-ledger.js");
