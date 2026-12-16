@@ -3,6 +3,7 @@ import test from "node:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import { io as connect } from "socket.io-client";
@@ -250,7 +251,10 @@ test("signed-in sockets establish scoped AI consent; redial does not carry it ov
   assert.ok(writes.some(x=>x.roomId===room.roomId&&!x.active));
 });
 
-test("loopback speech is off by default and answers only for opted-in actual call sessions", async t => {
+// Opt in with the absolute path to Video-Meet's frontend/webrtc/src/screening
+// at fee19644c51ef4dac337d19452b9e29b17a416f0 (fictional speech bridge).
+const bridgeDir = process.env.VIDEOMEET_TEST_SPEECH_BRIDGE_DIR;
+test("loopback speech is off by default and answers only for opted-in actual call sessions", { timeout: 15_000 }, async t => {
   const docs = new Map();
   const ledger = createConsentLedger({
     async findOne({ _id }) { return structuredClone(docs.get(_id) ?? null); },
@@ -298,7 +302,72 @@ test("loopback speech is off by default and answers only for opted-in actual cal
   assert.equal(await verified.setConsent(trustedCall,a,true),true);
   assert.equal(await verified.setConsent(trustedCall,b,true),true);
   assert.equal((await post("segments",eCookie,payload)).status,404);
-  const result=await post("segments",aCookie,payload);
+  let result, checkRevokedClient;
+  if (bridgeDir) {
+    const fromFrontend = file => import(pathToFileURL(join(bridgeDir, file)).href);
+    const { createFictionalSpeechBridge } = await fromFrontend("stagingSpeechBridge.mjs");
+    const { createLocalSpeechCapture } = await fromFrontend("localSpeechCapture.mjs");
+    // Exercise the real frontend modules via their dependency seams. This fixture
+    // adapts fetch to the real loopback HTTP server; it is not an HTTPS browser test.
+    let consented = true, recognizer, notified;
+    const requests = [];
+    const fixtureOrigin = "https://fictional.invalid";
+    const bridge = createFictionalSpeechBridge({
+      privateFictionalStaging:true, stagingOrigin:fixtureOrigin, browserOrigin:fixtureOrigin,
+      readVerifiedScope:()=>({ roomId, epoch, fictional:true, consented }),
+      uuid:()=>"fixture",
+      async fetcher(path, init) {
+        assert.equal(path,"/meeting-ai/speech/segments");
+        assert.equal(init.credentials,"same-origin");
+        assert.equal(init.redirect,"error");
+        requests.push(JSON.parse(init.body));
+        result=await fetch(server.origin+path,{
+          ...init, headers:{...init.headers, Cookie:aCookie, Origin:server.origin},
+        });
+        return result;
+      },
+    });
+    class FictionalRecognition {
+      processLocally = false;
+      quality = "";
+      static async available(options) {
+        assert.deepEqual(options,{langs:["en-US"],processLocally:true,quality:"conversation"});
+        return "available";
+      }
+      start(track) {
+        assert.equal(track, syntheticTrack);
+        assert.equal(this.processLocally,true);
+        recognizer=this;
+      }
+      abort() {}
+    }
+    const syntheticTrack = {kind:"audio",readyState:"live",enabled:true,muted:false};
+    const stream=bridge.open();
+    assert.ok(stream);
+    const delivered=new Promise(resolve=>{notified=resolve;});
+    const capture=createLocalSpeechCapture({
+      Recognition:FictionalRecognition, isGranted:scope=>consented&&scope===epoch,
+      onSegment:async segment=>notified(await stream.onSegment(segment)),
+    });
+    t.after(()=>{stream.cancel();capture.cancel();});
+    assert.equal(await capture.prepare(),true);
+    assert.equal(capture.start({epoch,track:syntheticTrack}),true);
+    const speechResult={resultIndex:0,results:[Object.assign([{transcript:payload.text}],{isFinal:true})]};
+    recognizer.onresult(speechResult);
+    assert.equal(await delivered,true);
+    assert.deepEqual(requests,[payload]);
+    checkRevokedClient=async()=>{
+      // The server denies writes even while the client still has stale consent.
+      assert.equal(await stream.onSegment({...payload,ordinal:1}),false);
+      assert.equal(requests.length,2);
+      assert.equal(result.status,404);
+      consented=false;
+      assert.equal(await stream.onSegment({...payload,ordinal:2}),false);
+      assert.equal(requests.length,2);
+    };
+  } else {
+    result=await post("segments",aCookie,payload);
+  }
   assert.equal(result.status,200);
   assert.equal(result.headers.get("Cache-Control"),"no-store");
   const {revision,segmentId}=await result.json();
@@ -306,6 +375,7 @@ test("loopback speech is off by default and answers only for opted-in actual cal
   assert.deepEqual(await (await post("revision",bCookie,query)).json(),
     {revision,segments:[{segmentId,text:payload.text}]});
   assert.equal(await verified.setConsent(trustedCall,b,false),true);
+  await checkRevokedClient?.();
   assert.equal((await post("revision",aCookie,query)).status,404);
   const ended=next(callee,"callended");
   caller.emit("endcall",{callId:"fictional-speech-call"});
