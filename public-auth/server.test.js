@@ -252,7 +252,7 @@ test("signed-in sockets establish scoped AI consent; redial does not carry it ov
 });
 
 // Opt in with the absolute path to Video-Meet's frontend/webrtc/src/screening
-// at fee19644c51ef4dac337d19452b9e29b17a416f0 (fictional speech bridge).
+// at 0f063118dcdffb886096e64b24aab252683eb632 (fictional speech bridge).
 const bridgeDir = process.env.VIDEOMEET_TEST_SPEECH_BRIDGE_DIR;
 test("loopback speech is off by default and answers only for opted-in actual call sessions", { timeout: 15_000 }, async t => {
   const docs = new Map();
@@ -303,7 +303,7 @@ test("loopback speech is off by default and answers only for opted-in actual cal
   assert.equal(await verified.setConsent(trustedCall,a,true),true);
   assert.equal(await verified.setConsent(trustedCall,b,true),true);
   assert.equal((await post("segments",eCookie,payload)).status,404);
-  let result, checkRevokedClient;
+  let result, checkRevokedClient, questionClient;
   if (bridgeDir) {
     const fromFrontend = file => import(pathToFileURL(join(bridgeDir, file)).href);
     const { createFictionalSpeechBridge } = await fromFrontend("stagingSpeechBridge.mjs");
@@ -318,16 +318,20 @@ test("loopback speech is off by default and answers only for opted-in actual cal
       readVerifiedScope:()=>({ roomId, epoch, fictional:true, consented }),
       uuid:()=>"fixture",
       async fetcher(path, init) {
-        assert.equal(path,"/meeting-ai/speech/segments");
+        assert.ok(["/meeting-ai/speech/segments","/meeting-ai/speech/answer"].includes(path));
         assert.equal(init.credentials,"same-origin");
         assert.equal(init.redirect,"error");
-        requests.push(JSON.parse(init.body));
-        result=await fetch(server.origin+path,{
+        if(path.endsWith("/segments")) requests.push(JSON.parse(init.body));
+        const response=await fetch(server.origin+path,{
           ...init, headers:{...init.headers, Cookie:aCookie, Origin:server.origin},
         });
-        return result;
+        if(path.endsWith("/segments")) result=response;
+        return response;
       },
     });
+    questionClient=bridge.openAnswer();
+    assert.ok(questionClient);
+    t.after(()=>questionClient.cancel());
     class FictionalRecognition {
       processLocally = false;
       quality = "";
@@ -389,11 +393,17 @@ test("loopback speech is off by default and answers only for opted-in actual cal
   assert.deepEqual(answer.evidence[0].ref,{type:"meetingSegment",meetingId:roomId,generation:epoch,revision,segmentId});
   assert.deepEqual(answer.actions,[]);
   assert.equal(answer.saved,false);
+  if (questionClient) {
+    assert.deepEqual(await questionClient.ask(question),{
+      status:"cited_excerpts",excerpts:[{text:payload.text,citation:{roomId,epoch,revision,segmentId}}],
+    });
+  }
   const unrelated=await (await post("answer",aCookie,{...question,question:"Who owns payroll?"})).json();
   assert.equal(unrelated.status,"no_answer");
   assert.deepEqual(unrelated.evidence,[]);
   assert.equal(await verified.setConsent(trustedCall,b,false),true);
   assert.equal((await post("answer",aCookie,question)).status,404);
+  if (questionClient) assert.equal(await questionClient.ask(question),null);
   await checkRevokedClient?.();
   assert.equal((await post("revision",aCookie,query)).status,404);
   const ended=next(callee,"callended");
