@@ -27,6 +27,20 @@ Configure signed HTTPS 200 rewrites from Netlify `/auth/*` to Render
 should be proxied. These are distinct from the old Render direct paths.
 Netlify [documents signing with x-nf-sign](https://docs.netlify.com/manage/routing/redirects/rewrites-proxies/#signed-proxy-redirects).
 
+An invalid optional proxy configuration keeps the direct Render account
+service running and leaves the proxied paths closed. Inspect the Render
+startup warning for the generic state; it does not log configuration values.
+
+If the site plan cannot restrict environment-variable scopes to Runtime,
+a production-only masked secret is still visible to Netlify production build
+processes. Never expose it through VITE-prefixed environment variables. Removing
+it from a Vite command does not hide it from install hooks or build plugins.
+Any all-scope exception requires an approved build path, locked and reviewed
+dependencies, no unreviewed plugins/scripts, and verification that the exact
+build output and logs contain no secret. This does not prove runtime-only
+isolation. Keep the proxy off and use direct Render account links if the
+build cannot meet the applicable security requirements.
+
 Verify actual forwarded Host, browser Origin and Fetch Metadata, and
 Set-Cookie passthrough before cutover. All protected responses must stay
 no-store. Cookies are host-only; the Netlify and Render sessions are separate

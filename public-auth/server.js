@@ -15,8 +15,15 @@ export function readVideoMeetConfig(env = process.env) {
   if (auth && !auth.secure && env.VIDEOMEET_ALLOW_INSECURE_LOOPBACK !== "true") {
     throw new Error("Product mode requires HTTPS; opt in explicitly to a loopback-only test.");
   }
-  const netlifyProxy = readNetlifyProxyConfig(env, auth);
-  return { auth, uiDir: env.VIDEOMEET_UI_DIR || null, ...(netlifyProxy ? { netlifyProxy } : {}) };
+  const base = { auth, uiDir: env.VIDEOMEET_UI_DIR || null };
+  try {
+    const netlifyProxy = readNetlifyProxyConfig(env, auth);
+    return netlifyProxy ? { ...base, netlifyProxy } : base;
+  } catch {
+    // Keep the existing Render account ingress available if the optional
+    // Netlify trust configuration is incomplete or invalid.
+    return { ...base, netlifyProxyMisconfigured: true };
+  }
 }
 
 export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy = null } = {}, {

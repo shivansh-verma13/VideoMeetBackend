@@ -64,8 +64,14 @@ test("proxy mode is off by default and refuses incomplete or mismatched launch c
   const absent = await api("/netlify/videomeet/config", { headers: proxyHeaders });
   assert.equal(absent.status, 404);
   assert.equal(absent.headers["cache-control"], "no-store");
-  assert.throws(() => readVideoMeetConfig({ ...env, VIDEOMEET_NETLIFY_PROXY_SECRET: "" }), /Invalid VideoMeet Netlify/);
-  assert.throws(() => readVideoMeetConfig({ ...env, VIDEOMEET_NETLIFY_UPSTREAM_ORIGIN: browser }), /Invalid VideoMeet Netlify/);
+  for (const badEnv of [{ ...env, VIDEOMEET_NETLIFY_PROXY_SECRET: "" }, { ...env, VIDEOMEET_NETLIFY_UPSTREAM_ORIGIN: browser }]) {
+    const misconfigured = readVideoMeetConfig(badEnv);
+    assert.equal(misconfigured.netlifyProxy, undefined);
+    assert.equal(misconfigured.netlifyProxyMisconfigured, true);
+    const rollback = await setup(t, misconfigured);
+    assert.equal((await rollback("/netlify/videomeet/config", { headers: proxyHeaders })).status, 404);
+    assert.equal((await rollback("/auth/login", postLogin({ Origin: direct }))).status, 200);
+  }
 });
 
 test("first-party Netlify origin reads calls-off config, creates host-only session and clears it", async t => {

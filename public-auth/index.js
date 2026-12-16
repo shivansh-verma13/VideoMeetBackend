@@ -11,6 +11,7 @@ if(config.auth?.mongoMode!=='public'||!config.auth.secure||config.uiDir!==resolv
 let authStore;
 try {
   authStore=await openMongoAuthStore(config.auth.mongoUri,{mode:'public'});
+  if (config.netlifyProxyMisconfigured) console.warn("VideoMeet Netlify account ingress is disabled: invalid configuration. Direct account ingress remains available.");
   const runtime=createVideoMeetServer(config,{authStore});
   runtime.server.listen(Number(process.env.PORT||5000),'0.0.0.0',()=>console.log('VideoMeet public auth-only service listening.'));
   for(const signal of ['SIGINT','SIGTERM'])process.once(signal,()=>runtime.close());
