@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { Server } from "socket.io";
 import { authConfig, createAuthRouter } from "./auth.js";
 import { isVerifiedNetlifyRequest, readNetlifyProxyConfig } from "./netlify-proxy.js";
+import { CALL_BROWSER_ORIGIN, createNetlifyCallTickets, isDirectNetlifyWebSocket } from "./netlify-call-tickets.js";
 import { registerCallSignaling } from "./signaling.js";
 
 export function readVideoMeetConfig(env = process.env) {
@@ -27,7 +28,7 @@ export function readVideoMeetConfig(env = process.env) {
 }
 
 export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy = null } = {}, {
-  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal,
+  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal, netlifyCallPilot,
 } = {}) {
   const root = uiDir === null ? null : realpathSync(uiDir);
   if (root && !statSync(join(root, "index.html")).isFile()) throw new Error("Expected a built VideoMeet UI.");
@@ -43,7 +44,9 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   }
   const app = express().disable("x-powered-by");
   const server = createServer(app);
-  const io = new Server(server, { serveClient: false, maxHttpBufferSize: 64 * 1024 });
+  const io = new Server(server, { serveClient: false, ...(netlifyCallPilot ? {connectTimeout:5000} : {}), maxHttpBufferSize: 64 * 1024 });
+  const directBindings = new WeakMap();
+  const activeNetlifySockets = new Map();
   const appHost = auth ? new URL(auth.origin).host : null;
   const sameOrigin = (req, strict = false) => {
     if (!auth || req.headers.host !== appHost) return false;
@@ -74,7 +77,14 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     try { return !!user && (localDirectCalls || (inviteCalls && (await betaCanSignal(user.id)) === true)); }
     catch { return false; }
   };
+  const publicPilot = auth?.secure && auth.mongoMode === "public" && netlifyProxy?.origin === CALL_BROWSER_ORIGIN
+    && netlifyCallPilot && typeof authStore?.session === "function" ? netlifyCallPilot : null;
+  const tickets = publicPilot ? createNetlifyCallTickets({
+    store:publicPilot.ticketStore, session:(key,at)=>authStore.session(key,at),
+    canSignal:id=>publicPilot.canSignal(id), now,
+  }) : null;
   const isEligible = async (socket) => {
+    if (directBindings.has(socket)) return socket.connected && await tickets.valid(directBindings.get(socket));
     const user = await sessionUser(socket.request);
     return Boolean(socket.connected && socket.data.userId && user?.id === socket.data.userId && await canSignal(user));
   };
@@ -85,20 +95,29 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     if (auth && !sameOrigin(req)) return res.sendStatus(403);
     next();
   });
-  const siteConfig = (_req, res, proxied = false) => res.json({
+  const siteConfig = (_req, res, proxied = false) => {
+    const live=proxied && publicPilot?.isAvailable()===true;
+    return res.json({
     mode: auth ? "product" : "sample",
-    ...(!proxied && inviteCalls ? { relayMode: "invite-beta" } : {}),
-    callMode: !proxied && inviteCalls ? "invite-beta" : !proxied && localDirectCalls ? "local-test" : "off",
+    ...(!proxied && inviteCalls ? { relayMode: "invite-beta" } : live ? {
+      relayMode:"public-pilot", signalingOrigin:auth.origin, signalingTransport:"websocket-ticket",
+    } : {}),
+    callMode: live ? "public-pilot" : !proxied && inviteCalls ? "invite-beta" : !proxied && localDirectCalls ? "local-test" : "off",
     ...(auth?.secure && auth.mongoMode !== "staging" ? {
       signupEnabled: auth.publicSignup === true && Boolean(auth.dbPath || auth.mongoUri || authStore),
       accountDeletionEnabled: auth.mongoMode === "public" && typeof authStore?.deleteAccount === "function",
     } : {}),
-  });
+    });
+  };
   app.get("/videomeet/config", (req, res) => siteConfig(req, res));
   const netlifyRoutes = new Set([
     "GET /videomeet/config", "GET /auth/session", "POST /auth/login", "POST /auth/signup",
     "POST /auth/logout", "POST /auth/delete-account",
   ]);
+  if (tickets) {
+    netlifyRoutes.add("POST /videomeet/relay");
+    netlifyRoutes.add("POST /videomeet/socket-ticket");
+  }
   app.use("/netlify", (req, res, next) => {
     res.set("Cache-Control", "no-store").vary("Origin");
     if (!netlifyProxy || !netlifyRoutes.has(req.method + " " + req.path)) return res.sendStatus(404);
@@ -108,6 +127,24 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   });
   app.get("/netlify/videomeet/config", (req, res) => siteConfig(req, res, true));
   app.use("/netlify/auth", users);
+  if (tickets) {
+    app.post("/netlify/videomeet/relay", async (req,res) => {
+      try {
+        const result=await publicPilot.checkout(await sessionUser(req),{
+          consented:req.get("X-VideoMeet-Live-Consent")==="yes",
+        });
+        if (result.status!==200) return res.status(result.status).json({code:result.code});
+        return res.json({relayConfig:result.config,expiresAt:result.expiresAt,...(result.readyAt ? {readyAt:result.readyAt}: {})});
+      } catch { return res.status(503).json({code:"relay_unavailable"}); }
+    });
+    app.post("/netlify/videomeet/socket-ticket", async (req,res) => {
+      if (req.get("X-VideoMeet-Live-Consent")!=="yes") return res.status(403).json({code:"live_consent_required"});
+      if (publicPilot.isAvailable()!==true) return res.status(503).json({code:"relay_unavailable"});
+      const result=await tickets.mint(req);
+      if (result.status!==200) return res.status(result.status).json({code:result.code});
+      return res.json({ticket:result.ticket,expiresAt:result.expiresAt});
+    });
+  }
   if (inviteCalls) {
     app.post("/videomeet/relay", async (req, res) => {
       if (!sameOrigin(req, true)) return res.sendStatus(403);
@@ -129,20 +166,39 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   // Engine.IO middleware checks both initial handshakes and subsequent polling/upgrade.
   // Same-origin browser polling GET may omit Origin. POST and upgrades must include it.
   io.engine.use(async (req, _res, next) => {
+    if (tickets && isDirectNetlifyWebSocket(req,appHost)) {
+      if (io.engine.clientsCount >= 16) return next(Error("Admission required"));
+      return next();
+    }
     const strict = req.method !== "GET" || Boolean(req.headers.upgrade);
     if (!sameOrigin(req, strict) || !await canSignal(await sessionUser(req))) return next(Error("Admission required"));
     return next();
   });
   io.use(async (socket, next) => {
+    if (tickets && isDirectNetlifyWebSocket(socket.request,appHost)) {
+      const binding=await tickets.consume(socket.handshake.auth?.ticket);
+      if (!binding || activeNetlifySockets.get(binding.userId)?.connected) return next(Error("Admission required"));
+      socket.data.userId=binding.userId;
+      directBindings.set(socket,binding);
+      return next();
+    }
     const user = await sessionUser(socket.request);
     if (!await canSignal(user)) return next(Error("Admission required"));
     socket.data.userId = user.id;
     return next();
   });
-  io.on("connection", (socket) => socket.use(async (_packet, next) => {
-    if (await isEligible(socket)) return next();
-    socket.disconnect(true);
-  }));
+  io.on("connection", socket => {
+    if (directBindings.has(socket)) {
+      const id=socket.data.userId;
+      if (activeNetlifySockets.get(id)?.connected) { socket.disconnect(true); return; }
+      activeNetlifySockets.set(id,socket);
+      socket.once("disconnect",()=>{ if (activeNetlifySockets.get(id)===socket) activeNetlifySockets.delete(id); });
+    }
+    socket.use(async (_packet,next)=>{
+      if (await isEligible(socket)) return next();
+      socket.disconnect(true);
+    });
+  });
   registerCallSignaling(io, { isEligible });
   let sweeping = false;
   const sweep = setInterval(async () => {

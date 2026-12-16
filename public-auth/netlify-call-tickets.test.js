@@ -1,0 +1,157 @@
+import assert from "node:assert/strict";
+import {createHash,createHmac} from "node:crypto";
+import {createServer} from "node:net";
+import {readFile} from "node:fs/promises";
+import {once} from "node:events";
+import test from "node:test";
+import {io as connect} from "socket.io-client";
+import {createVideoMeetServer} from "./server.js";
+import {configureNetlifyBatonPilot} from "./netlify-baton-runtime.js";
+import {CALL_BROWSER_ORIGIN,createNetlifyCallTickets} from "./netlify-call-tickets.js";
+
+function ticketDB(){
+  const entries=new Map();
+  return {
+    async replace(entry){entries.set(entry.sessionKey,entry);},
+    async take(hash,time){
+      for(const [id,row] of entries) if(row.ticketHash===hash && row.expiresAt>time){entries.delete(id);return row;}
+      return null;
+    },
+  };
+}
+const on=(socket,event)=>{
+  let timeout;
+  return Promise.race([
+    once(socket,event),
+    new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error("Timed out: "+event)),3000);}),
+  ]).finally(()=>clearTimeout(timeout));
+};
+test("durable one-use proof: 20-second TTL, rotating ticket in a session, atomically one admission, and revocation", async()=>{
+  let now=1_800_000_000_000, live=true;
+  const req={headers:{cookie:"__Host-videomeet_session="+"1".repeat(64)}};
+  const shared=ticketDB(), config={store:shared,session:async()=>live?{id:"fixture"}:null,canSignal:async()=>true,now:()=>now};
+  const one=createNetlifyCallTickets(config), two=createNetlifyCallTickets(config);
+  const first=await one.mint(req),second=await two.mint(req);
+  assert.equal(first.status,200);
+  assert.equal(second.expiresAt,now+20_000);
+  assert.equal(await one.consume(first.ticket),null);
+  assert.equal((await Promise.all([one.consume(second.ticket),two.consume(second.ticket)])).filter(Boolean).length,1);
+  const short=await one.mint(req);now+=20_000;
+  assert.equal(await two.consume(short.ticket),null);
+  const last=await one.mint(req);live=false;
+  assert.equal(await two.consume(last.ticket),null);
+});
+test("signed Netlify-only consent; cookie-free direct websocket; two-way fictional signaling, replay/URL rejection, and revocation",async t=>{
+  const pending=createServer().listen(0,"127.0.0.1");await once(pending,"listening");
+  const port=pending.address().port;await new Promise(resolve=>pending.close(resolve));
+  const base="http://127.0.0.1:"+port;
+  const netlifyProxy={origin:CALL_BROWSER_ORIGIN, signedSiteUrl:CALL_BROWSER_ORIGIN,upstreamHost:"127.0.0.1:"+port,
+    siteId:"00000000-0000-4000-8000-000000000001",secret:"fictional-netlify-signing-secret-not-real"};
+  const sessions=new Map(), seats=new Map(), socketClients=[];
+  const tokens=["a".repeat(64),"b".repeat(64),"c".repeat(64)];
+  const hash=x=>createHash("sha256").update(x).digest("hex");
+  const ticketStore=ticketDB();
+  let clock=Date.now();
+  const authStore={
+    session:async key=>sessions.get(key)??null,close:async()=>{},deleteAccount:async()=>true,
+    openPublicSocketTicketStore:async()=>ticketStore,
+    openPublicRelayLedger:async()=>({
+      async reserve({userId,slots,holdMs}) {
+        if (seats.has(userId)||seats.size>=slots) return false;
+        seats.set(userId,clock+holdMs);return true;
+      },
+    }),
+  };
+  for(const [i,token] of tokens.entries())sessions.set(hash(token),{id:"fixture-"+i,username:"fictional-"+i});
+  const cfg={auth:{secure:true,origin:"https://"+netlifyProxy.upstreamHost,mongoMode:"public",publicSignup:true},netlifyProxy};
+  const project="p_review-fictional.1";
+  const env={
+    VIDEOMEET_PUBLIC_CALL_PILOT:"true",VIDEOMEET_PUBLIC_RELAY_FREE_ISOLATED:"true",
+    VIDEOMEET_PUBLIC_RELAY_PROVIDER:"baton",VIDEOMEET_PUBLIC_RELAY_BATON_PROJECT:project,
+    VIDEOMEET_PUBLIC_RELAY_BATON_SECRET:"synthetic-only-local-signing-fixture",
+    VIDEOMEET_PUBLIC_RELAY_BATON_APPROVED_PUBLIC_NOCARD:"true",VIDEOMEET_PUBLIC_RELAY_ACTIVE_CUTOFF_VERIFIED:"true",
+    VIDEOMEET_PUBLIC_RELAY_BATON_SNAPSHOT:JSON.stringify({project,plan:"FREE",limitBytes:100_000_000_000,usedBytes:1000,observedAt:clock}),
+  };
+  assert.equal(await configureNetlifyBatonPilot({env:{},config:cfg,authStore}),null);
+  await assert.rejects(configureNetlifyBatonPilot({env,config:{auth:cfg.auth},authStore}),/canonical/);
+  const netlifyCallPilot=await configureNetlifyBatonPilot({env,config:cfg,authStore,now:()=>clock});
+  const runtime=createVideoMeetServer(cfg,{authStore,netlifyCallPilot,sessionSweepMs:20,now:()=>clock});
+  runtime.server.listen(port,"127.0.0.1");await once(runtime.server,"listening");
+  t.after(async()=>{for(const client of socketClients)client.disconnect();await runtime.close();});
+  const part=x=>Buffer.from(JSON.stringify(x)).toString("base64url");
+  const jd=part({alg:"HS256"})+"."+part({iss:"netlify",netlify_id:netlifyProxy.siteId,deploy_context:"production",
+    site_url:netlifyProxy.signedSiteUrl,exp:Math.floor(Date.now()/1000)+60});
+  const jwt=jd+"."+createHmac("sha256",netlifyProxy.secret).update(jd).digest("base64url");
+  const proxyHeaders={Origin:CALL_BROWSER_ORIGIN,"Sec-Fetch-Site":"same-origin","X-NF-Sign":jwt};
+  const consent={"X-VideoMeet-Live-Consent":"yes"};
+  const cookie=i=>({Cookie:"__Host-videomeet_session="+tokens[i]});
+  const post=(path,headers)=>fetch(base+"/netlify/videomeet/"+path,{method:"POST",headers});
+  const config=await (await fetch(base+"/netlify/videomeet/config",{headers:proxyHeaders})).json();
+  assert.equal(config.callMode,"public-pilot");assert.equal(config.signupEnabled,true);
+  assert.equal((await post("socket-ticket",{...proxyHeaders,...consent})).status,401);
+  assert.equal((await post("socket-ticket",{...cookie(0),...consent})).status,403);
+  assert.equal((await post("socket-ticket",{...proxyHeaders,...cookie(0)})).status,403);
+  assert.equal((await post("socket-ticket",{...proxyHeaders,...cookie(0),...consent})).status,403);
+  const proofs=[], turnUsers=[];
+  // Opt-in paired source smoke: adapt the local signed proxy fixture at the
+  // transport boundary, but execute the actual frontend validator/client.
+  const browserFixture=process.env.VIDEOMEET_LOCAL_FRONTEND_CALL_CLIENT;
+  const browserClient=browserFixture ? (await import("data:text/javascript;base64,"+
+    (await readFile(browserFixture)).toString("base64"))).createPublicCallClient : null;
+  for(const i of [0,1]){
+    if (browserClient) {
+      const client=browserClient((url,options)=>{
+        assert.match(url,/^\/videomeet\/(?:relay|socket-ticket)$/);
+        assert.equal(options.credentials,"same-origin");
+        assert.equal(options.redirect,"error");
+        assert.equal(options.headers["X-VideoMeet-Live-Consent"],"yes");
+        return fetch(base+"/netlify"+url,{...options,headers:{...proxyHeaders,...cookie(i),...options.headers}});
+      },()=>clock);
+      const relay=await client.prepareRelay();
+      turnUsers.push(relay.relayConfig.iceServers[0].username);
+      proofs.push(await client.getSocketTicket());
+    } else {
+      const relay=await post("relay",{...proxyHeaders,...cookie(i),...consent});
+      assert.equal(relay.status,200);
+      const {relayConfig}=await relay.json();
+      assert.equal(relayConfig.iceTransportPolicy,"relay");
+      turnUsers.push(relayConfig.iceServers[0].username);
+      const proof=await post("socket-ticket",{...proxyHeaders,...cookie(i),...consent});
+      assert.equal(proof.status,200);assert.equal(proof.headers.get("cache-control"),"no-store");
+      proofs.push((await proof.json()).ticket);
+    }
+  }
+  assert.notEqual(turnUsers[0],turnUsers[1]);
+  const third=await post("relay",{...proxyHeaders,...cookie(2),...consent});
+  assert.equal(third.status,429);
+  assert.equal((await third.json()).code,"pilot_at_capacity");
+  const client=(ticket,origin=CALL_BROWSER_ORIGIN,query)=> {
+    const sock=connect(base,{autoConnect:false,reconnection:false,transports:["websocket"],extraHeaders:{Origin:origin},
+      forceNew:true,auth:{ticket},...(query?{query}:{})});
+    socketClients.push(sock);return sock;
+  };
+  const a=client(proofs[0]),b=client(proofs[1]);
+  for(const invalid of [client(proofs[0],"https://other.invalid"),client(proofs[0],CALL_BROWSER_ORIGIN,{ticket:proofs[0]})]){
+    const refused=on(invalid,"connect_error");invalid.connect();await refused;
+  }
+  const joined=[a,b].map(c=>on(c,"connect"));a.connect();b.connect();await Promise.all(joined);
+  const replay=client(proofs[0]);const replayDenied=on(replay,"connect_error");replay.connect();await replayDenied;
+  async function call(caller,callee,callId){
+    const offered=on(callee,"calluser");
+    const ok=await caller.timeout(1500).emitWithAck("calluser",{userToCall:callee.id,signalData:{type:"offer"},callId});
+    assert.deepEqual(ok,{ok:true});assert.equal((await offered)[0].callId,callId);
+    const accepted=on(caller,"callaccepted");
+    callee.emit("answercall",{callId,signal:{type:"answer"}}); await accepted;
+    const ended=on(callee,"callended");caller.emit("endcall",{callId});await ended;
+  }
+  await call(a,b,"fixture1");await call(b,a,"fixture2");
+  const cut=on(a,"disconnect");sessions.delete(hash(tokens[0]));await cut;
+  assert.equal(b.connected,true);
+  const leaseCut=on(b,"disconnect");clock+=12*60_000;await leaseCut;
+  const stalePart=part({iss:"netlify",netlify_id:netlifyProxy.siteId,deploy_context:"production",
+    site_url:netlifyProxy.signedSiteUrl,exp:Math.floor(clock/1000)+60});
+  const staleJwt=part({alg:"HS256"})+"."+stalePart;
+  const staleHeaders={...proxyHeaders,"X-NF-Sign":staleJwt+"."+createHmac("sha256",netlifyProxy.secret).update(staleJwt).digest("base64url")};
+  const stale=await (await fetch(base+"/netlify/videomeet/config",{headers:staleHeaders})).json();
+  assert.equal(stale.callMode,"off");assert.equal(stale.signupEnabled,true);
+});
