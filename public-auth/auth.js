@@ -64,7 +64,7 @@ export function authConfig(env = process.env) {
 const handleAsync = (fn) => (req, res, next) => Promise.resolve().then(() => fn(req,res,next)).catch(next);
 
 // Persist registered identities, session hashes and throttle counters when configured.
-export function createAuthRouter(config, { now = Date.now, maxAttempts = 5, onSessionsChanged = () => {}, store: externalStore } = {}) {
+export function createAuthRouter(config, { now = Date.now, maxAttempts = 5, onSessionsChanged = () => {}, store: externalStore, browserOrigin = () => config?.origin } = {}) {
   const router = express.Router();
   if (config?.mongoUri && !externalStore) throw new Error("Staging authentication storage was not initialized.");
   const store = config && (externalStore ?? openAuthStore(config.dbPath ?? undefined));
@@ -80,13 +80,14 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5, onSe
     res.set("Cache-Control", "no-store").vary("Origin");
     if (!config) return res.status(503).json({ error: "AUTH_DISABLED" });
     const origin = req.get("origin");
-    if ((origin && origin !== config.origin) ||
-        (req.method !== "GET" && origin !== config.origin)) {
+    const expectedOrigin = browserOrigin(req);
+    if ((origin && origin !== expectedOrigin) ||
+        (req.method !== "GET" && origin !== expectedOrigin)) {
       return res.status(403).json({ error: "ORIGIN_NOT_ALLOWED" });
     }
-    if (origin === config.origin) {
+    if (origin === expectedOrigin) {
       res.set({
-        "Access-Control-Allow-Origin": config.origin,
+        "Access-Control-Allow-Origin": expectedOrigin,
         "Access-Control-Allow-Credentials": "true",
         "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type",

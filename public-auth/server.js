@@ -4,6 +4,7 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { Server } from "socket.io";
 import { authConfig, createAuthRouter } from "./auth.js";
+import { isVerifiedNetlifyRequest, readNetlifyProxyConfig } from "./netlify-proxy.js";
 import { registerCallSignaling } from "./signaling.js";
 
 export function readVideoMeetConfig(env = process.env) {
@@ -14,10 +15,11 @@ export function readVideoMeetConfig(env = process.env) {
   if (auth && !auth.secure && env.VIDEOMEET_ALLOW_INSECURE_LOOPBACK !== "true") {
     throw new Error("Product mode requires HTTPS; opt in explicitly to a loopback-only test.");
   }
-  return { auth, uiDir: env.VIDEOMEET_UI_DIR || null };
+  const netlifyProxy = readNetlifyProxyConfig(env, auth);
+  return { auth, uiDir: env.VIDEOMEET_UI_DIR || null, ...(netlifyProxy ? { netlifyProxy } : {}) };
 }
 
-export function createVideoMeetServer({ auth = null, uiDir = null } = {}, {
+export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy = null } = {}, {
   now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal,
 } = {}) {
   const root = uiDir === null ? null : realpathSync(uiDir);
@@ -50,7 +52,11 @@ export function createVideoMeetServer({ auth = null, uiDir = null } = {}, {
       }));
     }
   };
-  const users = createAuthRouter(auth, { now, onSessionsChanged: recheckSockets, store: authStore });
+  const trustedProxyOrigins = new WeakMap();
+  const users = createAuthRouter(auth, {
+    now, onSessionsChanged: recheckSockets, store: authStore,
+    browserOrigin: req => trustedProxyOrigins.get(req) ?? auth?.origin,
+  });
   const sessionUser = async (req) => {
     try { return await users.sessionUser(req); }
     catch { return null; }
@@ -72,15 +78,29 @@ export function createVideoMeetServer({ auth = null, uiDir = null } = {}, {
     if (auth && !sameOrigin(req)) return res.sendStatus(403);
     next();
   });
-  app.get("/videomeet/config", (_req, res) => res.json({
+  const siteConfig = (_req, res, proxied = false) => res.json({
     mode: auth ? "product" : "sample",
-    ...(inviteCalls ? { relayMode: "invite-beta" } : {}),
-    callMode: inviteCalls ? "invite-beta" : localDirectCalls ? "local-test" : "off",
+    ...(!proxied && inviteCalls ? { relayMode: "invite-beta" } : {}),
+    callMode: !proxied && inviteCalls ? "invite-beta" : !proxied && localDirectCalls ? "local-test" : "off",
     ...(auth?.secure && auth.mongoMode !== "staging" ? {
       signupEnabled: auth.publicSignup === true && Boolean(auth.dbPath || auth.mongoUri || authStore),
       accountDeletionEnabled: auth.mongoMode === "public" && typeof authStore?.deleteAccount === "function",
     } : {}),
-  }));
+  });
+  app.get("/videomeet/config", (req, res) => siteConfig(req, res));
+  const netlifyRoutes = new Set([
+    "GET /videomeet/config", "GET /auth/session", "POST /auth/login", "POST /auth/signup",
+    "POST /auth/logout", "POST /auth/delete-account",
+  ]);
+  app.use("/netlify", (req, res, next) => {
+    res.set("Cache-Control", "no-store").vary("Origin");
+    if (!netlifyProxy || !netlifyRoutes.has(req.method + " " + req.path)) return res.sendStatus(404);
+    if (!isVerifiedNetlifyRequest(req, netlifyProxy, now)) return res.sendStatus(403);
+    trustedProxyOrigins.set(req, netlifyProxy.origin);
+    next();
+  });
+  app.get("/netlify/videomeet/config", (req, res) => siteConfig(req, res, true));
+  app.use("/netlify/auth", users);
   if (inviteCalls) {
     app.post("/videomeet/relay", async (req, res) => {
       if (!sameOrigin(req, true)) return res.sendStatus(403);
