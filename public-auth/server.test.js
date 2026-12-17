@@ -480,8 +480,8 @@ test("two signed-in rehearsal panels share consent through real HTTP", {
       },
     });
     t.after(()=>{view.close();dom.window.close();});
-    const [consent,refresh,add,ask]=root.querySelectorAll("button");
-    return {root,consent,refresh,add,ask,requests};
+    const [consent,refresh,add,ask,retention]=root.querySelectorAll("button");
+    return {root,consent,refresh,add,ask,retention,requests};
   }
   async function until(check) {
     const deadline=Date.now()+2500;
@@ -498,6 +498,7 @@ test("two signed-in rehearsal panels share consent through real HTTP", {
   for (const view of [first,second,outsider]) {
     assert.equal(view.add.disabled,true);
     assert.equal(view.ask.disabled,true);
+    assert.equal(view.retention.disabled,true);
     await click(view);
   }
   assert.equal(outsider.consent.disabled,true);
@@ -511,12 +512,20 @@ test("two signed-in rehearsal panels share consent through real HTTP", {
   await click(first,first.ask);
   assert.match(first.root.querySelector("blockquote").textContent,/Thursday/);
   assert.match(first.root.querySelector("figcaption").textContent,/Transcript revision \d+/);
+  for (const view of [first,second]) {
+    await click(view,view.retention);
+    assert.deepEqual(view.requests.at(-1),["recap-consent",200]);
+    assert.equal(view.retention.disabled,true);
+    assert.match(view.root.textContent,/This does not create a recap/);
+  }
   await click(second,second.consent);
   assert.match(second.root.textContent,/Consent withdrawn/);
   await click(first);
   assert.equal(first.root.querySelector("blockquote"),null);
   assert.equal(first.ask.disabled,true);
   assert.equal(first.add.disabled,true);
+  assert.equal(first.retention.disabled,true);
+  assert.doesNotMatch(first.root.textContent,/Your approval was recorded/);
   const ended=next(callee,"callended");
   caller.emit("endcall",{callId:"panel-fixture-call"});
   await ended;
