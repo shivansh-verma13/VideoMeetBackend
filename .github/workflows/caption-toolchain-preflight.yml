@@ -49,6 +49,44 @@ jobs:
           test "$(git hash-object tools/CLAPACK/clapack.h)" = 4b28d3c1403ce35849a1475f9dc4a587b68649f9
           git apply --check ../kaldi.patch
           git apply ../kaldi.patch
+          test "$(git hash-object src/rnnlm/Makefile)" = d4b3f3ce0a894eff0b3c320d54483129f4c1db0e
+          cat > /tmp/port-kaldi-browser-io.py <<'PY'
+          #!/usr/bin/env python3
+          """Reject shell piped rspecifiers/wxfilenames in Emscripten only."""
+          import hashlib, pathlib, re, sys
+
+          raw=pathlib.Path(sys.argv[1]).read_bytes()
+          blob=hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
+          if blob!="96cd8fa1041e7d019bc67e35f247c3a54f9aaa16": raise ValueError("Unexpected pinned Kaldi I/O blob")
+          source=raw.decode()
+
+          def once(old, new):
+              global source
+              if source.count(old)!=1: raise ValueError("Unexpected pinned I/O source shape")
+              source=source.replace(old,new,1)
+
+          def guard_class(name):
+              start=source.index("class "+name+":")
+              end=source.index("\n};",start)+3
+              block=source[start:end]
+              once(block,"#ifndef __EMSCRIPTEN__\n"+block+"\n#endif  // __EMSCRIPTEN__")
+
+          once('#include "util/kaldi-pipebuf.h"','#ifndef __EMSCRIPTEN__\n#include "util/kaldi-pipebuf.h"\n#endif')
+          once("#if defined(_MSC_VER) \nstatic FILE *popen", "#if defined(_MSC_VER) && !defined(__EMSCRIPTEN__)\nstatic FILE *popen")
+          once("#ifndef _MSC_VER  // on VS, we don't need this type.",
+               "#if !defined(_MSC_VER) && !defined(__EMSCRIPTEN__)")
+          for name, kind, direction in [("PipeOutputImpl","kPipeOutput","output"),("PipeInputImpl","kPipeInput","input")]:
+              guard_class(name)
+              old="  } else if (type == "+kind+") {\n    impl_ = new "+name+"();"
+              once(old, "  } else if (type == "+kind+") {\n#ifdef __EMSCRIPTEN__\n"
+                   '    KALDI_WARN << "Pipe '+direction+' is not supported in browser builds.";\n'
+                   "    return false;\n#else\n    impl_ = new "+name+"();\n#endif")
+          pathlib.Path(sys.argv[2]).write_text(source)
+          PY
+          python3 /tmp/port-kaldi-browser-io.py src/util/kaldi-io.cc src/util/kaldi-io.browser.cc
+          printf '%s\n' 'd4ae232f8acbc61f6321ebed3b1745e7aeafef3876b2ea515348b97fbeb7d72c  src/util/kaldi-io.browser.cc' | sha256sum --check
+          mv src/util/kaldi-io.browser.cc src/util/kaldi-io.cc
+          rm /tmp/port-kaldi-browser-io.py
           cd ..
           curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 30 --max-filesize 300000 'https://codeload.github.com/alphacep/vosk-api/tar.gz/7012103b3bc7a3da67faf9eb452991e60fcd8af7' -o vosk.tar.gz
           printf '%s\n' 'c318b09c7329a9ea381005ebad59ae7a9cc723e38a679664f8f506d7fbc2fffd  vosk.tar.gz' | sha256sum --check
@@ -139,7 +177,7 @@ jobs:
             echo "::group::Kaldi relocatable inputs"
             cd "$k/src"
             CC=emcc CXX=em++ CXXFLAGS=-O3 LDFLAGS=-O3 emconfigure ./configure --use-cuda=no --static --static-fst=yes --fst-version=1.8.0 --clapack-root="$n/CLAPACK-3.2.1" --fst-root="$p" > /tmp/kaldi-configure.log 2>&1 || { tail -n 70 /tmp/kaldi-configure.log; exit 1; }
-            for t in base matrix util cudamatrix tree fstext gmm hmm lat lm transform chain decoder feat ivector nnet2 nnet3 online2; do
+            for t in base matrix util cudamatrix tree fstext gmm hmm lat lm transform chain decoder feat ivector nnet2 nnet3 rnnlm online2; do
               # Relocatable object rule only; final linkage below rejects every undefined symbol.
               EMMAKEN_CFLAGS="-r -s ERROR_ON_UNDEFINED_SYMBOLS=0 -Wl,--allow-undefined" emmake make -j2 -C "$t" CC=emcc CXX=em++ "kaldi-$t.bc" > /tmp/kaldi-build.log 2>&1 || { tail -n 70 /tmp/kaldi-build.log; exit 1; }
               name="$t/kaldi-$t.bc"
@@ -154,7 +192,7 @@ jobs:
             # The wrapper names these 16 inputs. Extra chain/nnet2 are staged, but
             # unresolved strict symbols must be reviewed before changing link inputs.
             libs=()
-            for t in base cudamatrix decoder feat fstext gmm hmm ivector lat lm matrix nnet3 online2 transform tree util; do libs+=("$k/src/$t/kaldi-$t.bc"); done
+            for t in base cudamatrix decoder feat fstext gmm hmm ivector lat lm matrix nnet3 online2 rnnlm transform tree util; do libs+=("$k/src/$t/kaldi-$t.bc"); done
             libs+=("$n/CLAPACK-3.2.1/lapack.a" "$n/CLAPACK-3.2.1/libcblaswr.a" "$n/CBLAS/lib/cblas.a" "$n/f2c_BLAS-3.8.0/blas.a" "$n/libf2c/libf2c.a" "$p/lib/libfst.a" "$p/lib/libfstngram.a")
             cd /work
             mkdir strict-out
@@ -176,10 +214,10 @@ jobs:
             grep -F "strict-out/vosk-loader.wasm " strict-out/vosk-link.trace > /dev/null
             test "$(od -An -tx1 -N4 strict-out/vosk-loader.wasm | tr -d " \n")" = 0061736d
             for f in strict-out/vosk-loader.{mjs,wasm} strict-out/vosk-link.trace; do test -s "$f"; done
-            if grep -Eiq "libarchive|ArchiveHelper|archive_(read|write)_|downloadAndExtract|IDBFS|vosk-link\.map" strict-out/vosk-loader.mjs strict-out/vosk-link.trace; then
+            if grep -Eiq "libarchive|ArchiveHelper|archive_(read|write)_|downloadAndExtract|popen|pclose|IDBFS|vosk-link\.map" strict-out/vosk-loader.mjs strict-out/vosk-link.trace; then
               echo "Legacy parser/persistent loader or bad map operand in strict link"; exit 5
             fi
-            node -e "const f=require(\"fs\");const m=new WebAssembly.Module(f.readFileSync(\"strict-out/vosk-loader.wasm\"));const imports=WebAssembly.Module.imports(m);if(imports.some(x=>/libarchive|ArchiveHelper|archive_(read|write)_|downloadAndExtract|IDBFS/i.test(x.module+\".\"+x.name)))process.exit(5);console.log(JSON.stringify({wasmImportCount:imports.length,wasmExportCount:WebAssembly.Module.exports(m).length,legacyMarkersAbsent:true}));"
+            node -e "const f=require(\"fs\");const m=new WebAssembly.Module(f.readFileSync(\"strict-out/vosk-loader.wasm\"));const imports=WebAssembly.Module.imports(m);if(imports.some(x=>/libarchive|ArchiveHelper|archive_(read|write)_|downloadAndExtract|popen|pclose|IDBFS/i.test(x.module+\".\"+x.name)))process.exit(5);console.log(JSON.stringify({wasmImportCount:imports.length,wasmExportCount:WebAssembly.Module.exports(m).length,legacyMarkersAbsent:true}));"
             wc -c strict-out/vosk-loader.{mjs,wasm} strict-out/vosk-link.trace
             sha256sum strict-out/vosk-loader.{mjs,wasm} strict-out/vosk-link.trace
             echo "::endgroup::"
