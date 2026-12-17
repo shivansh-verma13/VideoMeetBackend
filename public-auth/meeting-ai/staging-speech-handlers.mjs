@@ -7,12 +7,12 @@ const keys = (value, names) => value && typeof value === "object" && !Array.isAr
 // Mount only in a fictional review app, with a small JSON body parser and a
 // server-owned current call resolver. There is no production registration here.
 export function createStagingSpeechHandlers({
-  enabled = false, fictionalOnly = false, sameOrigin, sessionUser, resolveCurrent, ledger,
+  enabled = false, fictionalOnly = false, sameOrigin, sessionUser, resolveCurrent, ledger, hybrid,
 } = {}) {
   if (enabled !== true || fictionalOnly !== true) return null;
   if (![sameOrigin, sessionUser, resolveCurrent, ledger?.appendSpeech, ledger?.readRevision]
       .every(fn => typeof fn === "function")) throw Error("Verified staging speech dependencies required");
-  const composeAnswer = createSpeechCitedAnswer(ledger);
+  const composeAnswer = createSpeechCitedAnswer(ledger, { hybrid });
   function wrap(names, operation) {
     return async (req, res) => {
       res.setHeader("Cache-Control", "no-store");
