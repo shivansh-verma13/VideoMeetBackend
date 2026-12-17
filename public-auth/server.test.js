@@ -454,9 +454,11 @@ test("two signed-in rehearsal panels share consent through real HTTP", {
   const verified = createVerifiedCallConsent({ ledger, async findVerifiedScope(accountIds) {
     return { tenantId:"panel-fixture", accountIds, fictional:true };
   } });
-  let resolved, callRef;
+  let resolved, callRef, hybridQueries=0;
   const roomReady = new Promise(resolve => { resolved = resolve; });
-  const server = await testServer(t, { loopbackSpeechLedger:ledger, verifiedCallConsent:{
+  const server = await testServer(t, { loopbackSpeechLedger:ledger, loopbackSpeechHybrid:{
+    dimension:2, embedLocal:async()=>[1,0], vector:async()=>{ hybridQueries++; return []; },
+  }, verifiedCallConsent:{
     ...verified, async answered(...args) { callRef=args[0]; const room = await verified.answered(...args); resolved(room); return room; },
   } });
   const [a,b,e] = await Promise.all(["panel-first","panel-second","panel-outsider"].map(server.signup));
@@ -511,6 +513,7 @@ test("two signed-in rehearsal panels share consent through real HTTP", {
   await click(first,first.add);
   await click(first,first.ask);
   assert.match(first.root.querySelector("blockquote").textContent,/Thursday/);
+  assert.equal(hybridQueries,1);
   assert.match(first.root.querySelector("figcaption").textContent,/Transcript revision \d+/);
   for (const view of [first,second]) {
     await click(view,view.retention);

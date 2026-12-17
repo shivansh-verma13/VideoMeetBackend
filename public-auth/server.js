@@ -31,7 +31,7 @@ export function readVideoMeetConfig(env = process.env) {
 }
 
 export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy = null } = {}, {
-  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal, netlifyCallPilot, meetingAIFixture, meetingAIRank, verifiedCallConsent, meetingAIVector, fictionalNotesExporter, meetingAIHostedPermit, loopbackSpeechLedger,
+  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal, netlifyCallPilot, meetingAIFixture, meetingAIRank, verifiedCallConsent, meetingAIVector, fictionalNotesExporter, meetingAIHostedPermit, loopbackSpeechLedger, loopbackSpeechHybrid,
 } = {}) {
   const pilot = meetingAIFixture && structuredClone(meetingAIFixture);
   const hostedAI = isHostedAiPermit(meetingAIHostedPermit);
@@ -48,6 +48,7 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   if (fictionalNotesExporter !== undefined && (!pilot || typeof fictionalNotesExporter !== "function")) {
     throw new Error("Notes rehearsal requires a local fictional Meeting AI fixture.");
   }
+  if (loopbackSpeechHybrid !== undefined && !loopbackSpeechLedger) throw new Error("Speech hybrid adapter requires isolated rehearsal.");
   if (loopbackSpeechLedger !== undefined && (
     !auth?.dbPath || auth.secure || auth.mongoUri || new URL(auth.origin).hostname !== "127.0.0.1" ||
     netlifyProxy || netlifyCallPilot || relayBudget || betaCanSignal || hostedAI || pilot ||
@@ -190,7 +191,7 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
       req.socket.remoteAddress === "127.0.0.1" && sameOrigin(req, strict);
     const speech = createStagingSpeechHandlers({
       enabled: true, fictionalOnly: true, sameOrigin: isLocalOrigin, sessionUser,
-      resolveCurrent: verifiedCallConsent.resolveFictionalBrowserScope, ledger: loopbackSpeechLedger,
+      resolveCurrent: verifiedCallConsent.resolveFictionalBrowserScope, ledger: loopbackSpeechLedger, hybrid: loopbackSpeechHybrid,
     });
     const requireLocalOrigin = (req, res, next) => {
       res.set("Cache-Control", "no-store");
