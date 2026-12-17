@@ -99,5 +99,34 @@ export function createVerifiedCallConsent({ledger, findVerifiedScope}) {
     return { tenantId:state.entry.tenantId, roomId, epoch:state.status.epoch,
       roster:[...state.entry.accounts], fictional:true };
   }
-  return {answered,ended,authorize,setConsent,read,resolveCurrentFictional,fictionalControl,resolveFictionalBrowserScope};
+  async function allowFictionalRecap({ accountId, roomId, epoch } = {}) {
+    const state = await fictionalStatus(accountId);
+    if (!state || !state.status.consented || state.entry.roomId !== roomId ||
+        state.status.epoch !== epoch) return false;
+    return ledger.allowPostCallRecap(state.principal, { roomId, epoch });
+  }
+
+  // Only the trusted rehearsal controller can intentionally finish a recap.
+  // Ordinary browser hang-up, disconnect and expiry still call ended().
+  async function finishFictionalRecap(call) {
+    const entry = live.get(call);
+    if (!entry?.fictional || !entry.epoch) return null;
+    const current = await ledger.readConsent(
+      { tenantId: entry.tenantId, accountId: entry.accounts[0] }, entry.roomId,
+    );
+    if (live.get(call) !== entry) return null;
+    live.delete(call);
+    const scope = { tenantId: entry.tenantId, roomId: entry.roomId, epoch: current?.epoch };
+    try {
+      const revision = current && await ledger.finishForPostCallRecap(scope);
+      if (revision !== null && Number.isSafeInteger(revision)) return { ...scope, revision };
+      // Also clears active text if the epoch changed during completion.
+      await ledger.setRoom({ ...scope, roster:[], rosterSequence:++entry.seq });
+      return null;
+    } catch (error) {
+      await ledger.setRoom({ ...scope, roster:[], rosterSequence:++entry.seq });
+      throw error;
+    }
+  }
+  return {answered,ended,authorize,setConsent,read,resolveCurrentFictional,fictionalControl,resolveFictionalBrowserScope,allowFictionalRecap,finishFictionalRecap};
 }
