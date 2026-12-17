@@ -4,7 +4,7 @@
 import {randomUUID} from "node:crypto";
 const id = v => typeof v === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(v);
 
-export function createVerifiedCallConsent({ledger, findVerifiedScope, now = Date.now}) {
+export function createVerifiedCallConsent({ledger, findVerifiedScope, now = Date.now, allowLiveSpeech = false}) {
   if (!ledger || typeof findVerifiedScope !== "function") throw Error("verified_scope_required");
   const live = new Map();
   const latestFinalized = new Map();
@@ -22,6 +22,13 @@ export function createVerifiedCallConsent({ledger, findVerifiedScope, now = Date
           !accounts.every(a=>scope.accountIds.includes(a))) return null;
       entry.tenantId=scope.tenantId;
       entry.fictional=scope.fictional===true;
+      // Set only by the trusted signaling/tenant adapter. Real capture is not
+      // promoted from a fixture or a caller-provided room identifier.
+      if (allowLiveSpeech === true && !entry.fictional && scope.mode === "live" &&
+          Number.isSafeInteger(scope.callExpiresAt) && scope.callExpiresAt > now()) {
+        entry.callExpiresAt = scope.callExpiresAt;
+        entry.liveSockets = [caller,callee];
+      }
       const epoch=await ledger.setRoom({tenantId:entry.tenantId,roomId:entry.roomId,roster:accounts,rosterSequence:++entry.seq});
       if (live.get(call)!==entry || !epoch) return null;
       entry.epoch=epoch;
@@ -141,6 +148,39 @@ export function createVerifiedCallConsent({ledger, findVerifiedScope, now = Date
       throw error;
     }
   }
+  function findLive(accountId) {
+    if (allowLiveSpeech !== true || !id(accountId)) return null;
+    const entries = [...live.entries()].filter(([,entry]) => entry.epoch && !entry.fictional &&
+      entry.callExpiresAt > now() && entry.accounts.includes(accountId) &&
+      entry.liveSockets?.every(socket=>socket.connected === true));
+    return entries.length === 1 ? entries[0] : null;
+  }
+  function resolveLiveCallScope(accountId) {
+    const [call,entry] = findLive(accountId) ?? [];
+    if (!entry || live.get(call) !== entry) return null;
+    return {mode:"live",tenantId:entry.tenantId,roomId:entry.roomId,
+      roster:[...entry.accounts],callExpiresAt:entry.callExpiresAt};
+  }
+  async function liveSpeechControl({accountId,expected,granted} = {}) {
+    const [call,entry] = findLive(accountId) ?? [];
+    if (!entry) return null;
+    const principal = {tenantId:entry.tenantId,accountId};
+    let status = await ledger.readConsent(principal,entry.roomId);
+    const current = () => {
+      const [latestCall, latestEntry] = findLive(accountId) ?? [];
+      return latestCall === call && latestEntry === entry;
+    };
+    if (!status || !current()) return null;
+    if (expected) {
+      if (expected.roomId !== entry.roomId || expected.epoch !== status.epoch ||
+          typeof granted !== "boolean") return null;
+      if (!await ledger.setConsent(principal,{roomId:entry.roomId,epoch:status.epoch,granted})) return null;
+      status = await ledger.readConsent(principal,entry.roomId);
+      if (!status || !current()) return null;
+    }
+    return {roomId:entry.roomId,epoch:status.epoch,granted:status.granted,consented:status.consented};
+  }
+
   async function readLatestFictionalRecap(accountId) {
     if (!id(accountId)) return null;
     const pointer = latestFinalized.get(accountId);
@@ -167,5 +207,5 @@ export function createVerifiedCallConsent({ledger, findVerifiedScope, now = Date
     return ok;
   }
 
-  return {readLatestFictionalRecap,withdrawLatestFictionalRecap,answered,ended,authorize,setConsent,read,resolveCurrentFictional,fictionalControl,resolveFictionalBrowserScope,allowFictionalRecap,finishFictionalRecap};
+  return {resolveLiveCallScope,liveSpeechControl,readLatestFictionalRecap,withdrawLatestFictionalRecap,answered,ended,authorize,setConsent,read,resolveCurrentFictional,fictionalControl,resolveFictionalBrowserScope,allowFictionalRecap,finishFictionalRecap};
 }
