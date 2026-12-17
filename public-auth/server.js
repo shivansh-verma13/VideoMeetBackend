@@ -52,7 +52,8 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     !auth?.dbPath || auth.secure || auth.mongoUri || new URL(auth.origin).hostname !== "127.0.0.1" ||
     netlifyProxy || netlifyCallPilot || relayBudget || betaCanSignal || hostedAI || pilot ||
     typeof verifiedCallConsent?.resolveFictionalBrowserScope !== "function" ||
-    typeof verifiedCallConsent?.fictionalControl !== "function"
+    typeof verifiedCallConsent?.fictionalControl !== "function" ||
+    typeof verifiedCallConsent?.allowFictionalRecap !== "function"
   )) {
     throw new Error("Speech rehearsal requires isolated loopback authentication and verified fictional signaling.");
   }
@@ -211,6 +212,23 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
         return res.status(503).json({code:"speech_unavailable"});
       }
     };
+    app.post("/meeting-ai/speech/recap-consent", requireLocalOrigin, parseSpeech, async (req, res) => {
+      try {
+        const user = await sessionUser(req);
+        if (!user) return res.status(401).json({code:"authentication_required"});
+        const b = req.body;
+        if (!b || typeof b !== "object" || Array.isArray(b) || Object.keys(b).length !== 3 ||
+            typeof b.roomId !== "string" || typeof b.epoch !== "string" || b.approveRetention !== true) {
+          return res.status(400).json({code:"invalid_input"});
+        }
+        const ok = await verifiedCallConsent.allowFictionalRecap({
+          accountId:user.id,roomId:b.roomId,epoch:b.epoch,
+        });
+        return ok ? res.json({approved:true,retentionHours:24}) : res.status(404).json({code:"speech_unavailable"});
+      } catch {
+        return res.status(503).json({code:"speech_unavailable"});
+      }
+    });
     app.post("/meeting-ai/speech/scope", requireLocalOrigin, parseSpeech, control(false));
     app.post("/meeting-ai/speech/consent", requireLocalOrigin, parseSpeech, control(true));
     app.post("/meeting-ai/speech/segments", requireLocalOrigin, parseSpeech, speech.append);

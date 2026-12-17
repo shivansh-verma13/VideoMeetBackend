@@ -524,3 +524,55 @@ test("two signed-in rehearsal panels share consent through real HTTP", {
   assert.equal(first.consent.disabled,true);
   assert.deepEqual(first.requests.at(-1),["scope",404]);
 });
+
+test("fictional retention approval uses the signed-in participant, without exposing a finish route", async t => {
+  const ledger=fictionalLedger();
+  const verified=createVerifiedCallConsent({ledger, async findVerifiedScope(accountIds) {
+    return {tenantId:"retention-fixture",accountIds,fictional:true};
+  }});
+  let announce, callRef;
+  const ready=new Promise(resolve=>{announce=resolve;});
+  const server=await testServer(t,{loopbackSpeechLedger:ledger,verifiedCallConsent:{
+    ...verified,async answered(call,...participants){
+      callRef=call;
+      announce(await verified.answered(call,...participants));
+    },
+  }});
+  const [a,b,e]=await Promise.all(["recap-first","recap-second","recap-outsider"].map(server.signup));
+  const caller=server.client(a),callee=server.client(b);
+  await Promise.all([open(caller),open(callee)]);
+  await offered(caller,callee,"recap-fixture-call");
+  const {roomId}=await ready;
+  const post=(path,cookie,data,origin=server.origin)=>fetch(server.origin+"/meeting-ai/speech/"+path,{
+    method:"POST",headers:{Origin:origin,"Content-Type":"application/json",...(cookie&&{Cookie:cookie})},
+    body:JSON.stringify(data),
+  });
+  const {epoch}=await (await post("scope",a,{})).json();
+  const scope={roomId,epoch};
+  const approval={...scope,approveRetention:true};
+  assert.equal((await post("recap-consent",null,approval)).status,401);
+  assert.equal((await post("recap-consent",a,approval,"https://unrelated.invalid")).status,403);
+  assert.equal((await post("recap-consent",a,approval)).status,404);
+  for (const cookie of [a,b]) assert.equal((await post("consent",cookie,{...scope,granted:true})).status,200);
+  assert.equal((await post("recap-consent",a,scope)).status,400);
+  assert.equal((await post("recap-consent",a,{...approval,accountId:"other"})).status,400);
+  assert.equal((await post("recap-consent",e,approval)).status,404);
+  assert.equal((await post("recap-consent",a,{...approval,epoch:"stale"})).status,404);
+  const line="Fictional budget review is Friday.";
+  const write=await post("segments",a,{...scope,streamId:"fixture",ordinal:0,text:line});
+  assert.equal(write.status,200);
+  const {revision}=await write.json();
+  for (const cookie of [a,b]) {
+    const response=await post("recap-consent",cookie,approval);
+    assert.equal(response.status,200);
+    assert.equal(response.headers.get("Cache-Control"),"no-store");
+    assert.deepEqual(await response.json(),{approved:true,retentionHours:24});
+  }
+  assert.equal((await post("finish",a,scope)).status,404);
+  const sealed=await verified.finishFictionalRecap(callRef);
+  assert.deepEqual(sealed,{tenantId:"retention-fixture",...scope,revision});
+  assert.equal((await post("recap-consent",b,approval)).status,404);
+  const user=(await (await server.auth("session",{cookie:b,method:"GET"})).json()).user;
+  const finalized=await ledger.readFinalizedSpeech({tenantId:sealed.tenantId,accountId:user.id},sealed);
+  assert.equal(finalized.segments[0].text,line);
+});
