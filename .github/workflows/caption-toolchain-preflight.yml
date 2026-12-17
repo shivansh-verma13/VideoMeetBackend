@@ -1,4 +1,4 @@
-name: Caption Kaldi base preflight
+name: Caption Kaldi matrix linkage preflight
 on:
   push:
     branches: [review/video-caption-toolchain-preflight-20261217]
@@ -7,7 +7,7 @@ permissions: {}
 jobs:
   inspect:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 16
     env:
       IMAGE: docker.io/dockcross/web-wasm@sha256:12e12d874649d17e231c76995556e60f7ecca44633f8689022a98d5e75d3ce4d
     steps:
@@ -49,18 +49,42 @@ jobs:
             test "$(git hash-object src/base/Makefile)" = 49af4f87ff4db11435f7b13ee6cb7c9c184be6f7
             test "$(git hash-object src/configure)" = c74d67af8b2d76a574ebf414eb5390280ef3ba33
             test "$(git hash-object tools/CLAPACK/clapack.h)" = 4b28d3c1403ce35849a1475f9dc4a587b68649f9
+            test "$(git hash-object src/matrix/Makefile)" = 398179a35e321040be1abb67664ca33a27e21a6e
+            test "$(git hash-object src/matrix/cblas-wrappers.h)" = f869ab7e078e6f4a09b5ce9d6088c1aa04d56f3a
             git apply --check ../kaldi.patch
             git apply ../kaldi.patch
           )
           curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 60 --max-filesize 15000000 'https://gitlab.inria.fr/multispeech/kaldi.web/clapack-wasm/-/archive/a24a1c96415b1f39053be724012512d02bef904d/clapack-wasm-a24a1c96415b1f39053be724012512d02bef904d.tar.gz' -o clapack.tar.gz
           printf '%s\n' 'fb723787ac81466363737b5323ac08f33e376f845ecbca6232d957d6487dae0b  clapack.tar.gz' | sha256sum --check
           tar --no-same-owner --no-same-permissions -xzf clapack.tar.gz
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 30 --max-filesize 800000 'https://raw.githubusercontent.com/ccoreilly/vosk-browser/4b8eb257503108d96819854d3984372903c2259e/builder/clapack-wasm.patch' -o clapack.patch
+          test "$(git hash-object clapack.patch)" = aa011915282a5505b5da3ccf34c8f0f1f7f6f316
+          (
+            cd clapack-wasm-a24a1c96415b1f39053be724012512d02bef904d
+            git apply --check ../clapack.patch
+            git apply ../clapack.patch
+          )
           rm -f openfst.tar.gz kaldi.tar.gz clapack.tar.gz
-      - name: Configure Kaldi and compile only its base target offline
+      - name: Link only Kaldi matrix and base with the four wrapper numerical archives offline
         shell: bash
         run: |
           set -euo pipefail
           d="$RUNNER_TEMP/caption-openfst-source"
+          cat > "$d/matrix-probe.cc" <<'CPP'
+          #include <cmath>
+          #include "matrix/kaldi-matrix.h"
+          int main() {
+            kaldi::Matrix<float> a(2, 2), output(2, 2);
+            a(0, 0) = 2.0f;
+            a(1, 1) = 4.0f;
+            output.AddMatMat(1.0f, a, kaldi::kNoTrans, a, kaldi::kNoTrans, 0.0f);
+            output.Invert();
+            return std::abs(output(0, 0) - 0.25f) > 0.00001f ||
+                   std::abs(output(1, 1) - 0.0625f) > 0.00001f ||
+                   std::abs(output(0, 1)) > 0.00001f ||
+                   std::abs(output(1, 0)) > 0.00001f;
+          }
+          CPP
           docker pull --platform linux/amd64 "$IMAGE"
           docker run --rm --platform linux/amd64 --network none --cap-drop ALL --security-opt=no-new-privileges --read-only --user "$(id -u):$(id -g)" --pids-limit 256 --memory 3g --tmpfs /tmp:rw,nosuid,nodev,size=256m -e HOME=/tmp -e LANG=C -e TZ=UTC -e SOURCE_DATE_EPOCH=1609459200 -v "$d:/work:rw" -w /work --entrypoint /bin/sh "$IMAGE" -ec '
             emcc --version
@@ -73,6 +97,12 @@ jobs:
             ) > /tmp/fst-build.log 2>&1 || { tail -n 65 /tmp/fst-build.log; exit 1; }
             test -s /work/openfst-prefix/include/fst/fst.h
             test -s /work/openfst-prefix/lib/libfst.a
+            n=/work/clapack-wasm-a24a1c96415b1f39053be724012512d02bef904d
+            (cd "$n"; make libf2c blas cblas clapack) > /tmp/numerical-build.log 2>&1 || { tail -n 75 /tmp/numerical-build.log; exit 1; }
+            for a in CLAPACK-3.2.1/lapack.a CLAPACK-3.2.1/libcblaswr.a CBLAS/lib/cblas.a f2c_BLAS-3.8.0/blas.a; do
+              test -s "$n/$a"
+              sha256sum "$n/$a"
+            done
             cd /work/kaldi-6417ac1dece94783e80dfbac0148604685d27579/src
             test -w base
             clapack=/work/clapack-wasm-a24a1c96415b1f39053be724012512d02bef904d/CLAPACK-3.2.1
@@ -85,6 +115,15 @@ jobs:
               magic=$(od -An -tx1 -N4 "base/$f" | tr -d " \n")
               case "$magic" in 0061736d|4243c0de) ;; *) printf "Unexpected member %s: %s\n" "$f" "$magic"; exit 1;; esac
             done
-            sha256sum base/kaldi-base.bc
-            printf "Kaldi base target only. No numerical linking, worker build, publication, or deployment.\n"
+            EMMAKEN_CFLAGS="-r -s ERROR_ON_UNDEFINED_SYMBOLS=0 -Wl,--allow-undefined" emmake make -j2 -C matrix CC=emcc CXX=em++ kaldi-matrix.bc > /tmp/matrix-build.log 2>&1 || { tail -n 75 /tmp/matrix-build.log; exit 1; }
+            test -s matrix/kaldi-matrix.bc
+            sha256sum base/kaldi-base.bc matrix/kaldi-matrix.bc
+            em++ -std=c++17 -O1 -DHAVE_CLAPACK -DKALDI_DOUBLEPRECISION=0 -I. -I../tools/CLAPACK \
+              /work/matrix-probe.cc base/kaldi-base.bc matrix/kaldi-matrix.bc \
+              "$n/CLAPACK-3.2.1/lapack.a" "$n/CLAPACK-3.2.1/libcblaswr.a" "$n/CBLAS/lib/cblas.a" "$n/f2c_BLAS-3.8.0/blas.a" \
+              -s ERROR_ON_UNDEFINED_SYMBOLS=1 -s ENVIRONMENT=node -o /tmp/matrix-probe.js > /tmp/matrix-link.log 2>&1 || { tail -n 75 /tmp/matrix-link.log; exit 1; }
+            test "$(od -An -tx1 -N4 /tmp/matrix-probe.wasm | tr -d " \n")" = 0061736d
+            node /tmp/matrix-probe.js
+            sha256sum /tmp/matrix-probe.wasm
+            printf "Kaldi matrix multiplication and inversion passed; no worker build, upload, or deployment.\n"
           '
