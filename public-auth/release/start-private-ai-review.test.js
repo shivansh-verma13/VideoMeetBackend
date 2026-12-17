@@ -183,7 +183,7 @@ test("private lexical fixture through HTTPS is explicitly selected, labeled, and
 test("private launcher mounts transcription only for its two signed-in staged call participants", {timeout:6000}, async t=>{
  const env={...stage(),VIDEOMEET_AI_PRIVATE_EVIDENCE_MODE:"lexical-fixture",
   VIDEOMEET_AI_PRIVATE_LIVE_REVIEW_UNTIL:new Date(Date.now()+60_000).toISOString()};
- for(const when of [new Date(Date.now()-1000).toISOString(),new Date(Date.now()+3600_000).toISOString(),"tomorrow"]){
+ for(const when of [new Date(Date.now()+3600_000).toISOString(),"tomorrow"]){
   assert.throws(()=>verifyPrivateAiReviewEnv({...env,VIDEOMEET_AI_PRIVATE_LIVE_REVIEW_UNTIL:when}));
  }
  assert.throws(()=>verifyPrivateAiReviewEnv({...env,VIDEOMEET_AI_PRIVATE_EVIDENCE_MODE:"atlas-fixture"}));
@@ -227,4 +227,14 @@ test("private launcher mounts transcription only for its two signed-in staged ca
  assert.equal((await noRole("segments",{...line,ordinal:1},host)).status,404);
  const ended=once(callee,"callended");caller.emit("endcall",{callId});await ended;
  assert.equal((await noRole("scope",{},host)).status,404);
+});
+
+test("an expired review setting restarts with signaling and live transcription off",async t=>{
+ const env={...stage(),VIDEOMEET_AI_PRIVATE_EVIDENCE_MODE:"lexical-fixture",
+  VIDEOMEET_AI_PRIVATE_LIVE_REVIEW_UNTIL:new Date(Date.now()-1000).toISOString()};
+ const {call}=await fixture(t,env);
+ const config=(await call("/videomeet/config")).body;
+ assert.equal(config.callMode,"off");
+ assert.equal(config.meetingAI.liveSpeech,undefined);
+ assert.equal((await call("/meeting-ai/live-speech/scope",{data:{}})).status,404);
 });

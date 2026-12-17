@@ -1,5 +1,5 @@
 // No production entrypoint imports this launcher. The TLS preview is a separate service.
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -18,9 +18,9 @@ function readLiveReviewDeadline(env,now=Date.now){
  const deadline=Date.parse(raw);
  if(!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(raw)||
     !Number.isSafeInteger(deadline)||new Date(deadline).toISOString()!==raw||
-    deadline<=now()||deadline>now()+maxReviewMs||
+    deadline>now()+maxReviewMs||
     env.VIDEOMEET_AI_PRIVATE_EVIDENCE_MODE!=="lexical-fixture")throw invalid();
- return deadline;
+ return deadline<=now()?null:deadline;
 }
 
 export function verifyPrivateAiReviewEnv(env){
@@ -78,7 +78,8 @@ if(process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).
   let atlasAdapter;
   try {if(process.env.VIDEOMEET_AI_PRIVATE_EVIDENCE_MODE!=="lexical-fixture")atlasAdapter=await openPinnedFixtureAdapter(process.env);}
   catch {console.warn("Private Meeting AI: pinned Atlas fixture not ready.");}
-  const runtime=openPrivateAiReview(process.env,{atlasAdapter});
+  const stagedBuild=resolve("ui-private-live-review");
+  const runtime=openPrivateAiReview(process.env,{atlasAdapter,...(existsSync(stagedBuild)&&{uiDir:stagedBuild})});
   runtime.server.listen(Number(process.env.PORT||5000),"0.0.0.0",()=>console.log("Private fictional Meeting AI staging listener ready."));
   for(const signal of ["SIGTERM","SIGINT"])process.once(signal,()=>runtime.close());
  }catch{
