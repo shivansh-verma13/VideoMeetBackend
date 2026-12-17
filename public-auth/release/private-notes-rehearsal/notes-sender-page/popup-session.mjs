@@ -50,7 +50,7 @@ export function createNotesPopupSession({view,prepare,notify=()=>{},now=Date.now
     };
     view.addEventListener("message",held.receive);
     // Do this before awaiting any server I/O, within the user's trusted click.
-    try{held.popup=view.open(popupUrl,"_blank","popup");}catch{}
+    try{held.popup=view.open(popupUrl,"_blank");}catch{}
     if(!held.popup || held.popup.closed){failed("blocked");return false;}
     arm(Math.min(deadline,now()+90_000));
     notify("waiting");
