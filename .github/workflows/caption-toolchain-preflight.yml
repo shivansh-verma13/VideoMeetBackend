@@ -1,4 +1,4 @@
-name: Caption OpenFST preflight
+name: Caption OpenFST static interface preflight
 on:
   push:
     branches: [review/video-caption-toolchain-preflight-20261217]
@@ -7,7 +7,7 @@ permissions: {}
 jobs:
   inspect:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 12
     env:
       IMAGE: docker.io/dockcross/web-wasm@sha256:12e12d874649d17e231c76995556e60f7ecca44633f8689022a98d5e75d3ce4d
     steps:
@@ -31,29 +31,44 @@ jobs:
           test "$(git hash-object configure.ac)" = 9ab882429211cccdc4763fa3e7c60f20a2dd1173
           test "$(git hash-object COPYING)" = d88414a46bf43c550cc8291827b40455c384c41e
           test "$(git hash-object src/lib/Makefile.am)" = ca8b662af452629a828e596341a8c36cfec12301
+          test "$(git hash-object src/include/Makefile.am)" = e1ee85d881a982a50161e1511d506ce6a1502601
+          test "$(git hash-object src/extensions/ngram/Makefile.am)" = a9e475a21b9a7771869b85b86de2f0e23d674379
+          test "$(git hash-object src/include/fst/extensions/ngram/ngram-fst.h)" = 6eab44ed5871ff98d220cbc8e1667a5f612b1021
           git apply --check ../patch-only/tools/openfst.patch
           git apply ../patch-only/tools/openfst.patch
           test "$(git hash-object configure.ac)" = 94ff4824c1544c3ab2d767750f0489bc4c324a57
-      - name: Configure and compile only core OpenFST static library offline
+      - name: Verify OpenFST core, ngram, and installed headers link offline
         shell: bash
         run: |
           set -euo pipefail
           d="$RUNNER_TEMP/caption-openfst-source/openfst-30e2df4484a1b263a6303f3c83146db063ebaa20"
+          cat > "$d/interface-probe.cc" <<'CPP'
+          #include <fst/fstlib.h>
+          #include <fst/extensions/ngram/ngram-fst.h>
+          #include <fst/extensions/ngram/bitmap-index.h>
+          int main(int argc, char **) {
+            fst::FstHeader header;
+            fst::BitmapIndex index;
+            return static_cast<int>(header.DebugString().size() + index.Rank1(argc - 1));
+          }
+          CPP
           docker pull --platform linux/amd64 "$IMAGE"
           docker run --rm --platform linux/amd64 --network none --cap-drop ALL --security-opt=no-new-privileges --read-only --user "$(id -u):$(id -g)" --pids-limit 256 --memory 3g --tmpfs /tmp:rw,nosuid,nodev,size=256m -e HOME=/tmp -e LANG=C -e TZ=UTC -e SOURCE_DATE_EPOCH=1609459200 -v "$d:/work:rw" -w /work --entrypoint /bin/sh "$IMAGE" -ec '
             test -w /work && test -w /work/src/lib
             emcc --version
-            autoreconf --version | head -n 1
             autoreconf -i > /tmp/autoreconf.log 2>&1 || { tail -n 60 /tmp/autoreconf.log; exit 1; }
-            emconfigure ./configure --prefix=/work/output --enable-static --disable-shared --with-pic CXX=em++ CXXFLAGS="-g0 -O2" > /tmp/configure.log 2>&1 || { tail -n 60 /tmp/configure.log; exit 1; }
-            emmake make -j2 -C src/lib libfst.la > /tmp/build.log 2>&1 || { tail -n 70 /tmp/build.log; exit 1; }
-            archive=src/lib/.libs/libfst.a
-            test -s "$archive"
-            emar t "$archive" > /tmp/members
-            grep -Fx fst.o /tmp/members
-            magic=$(emar p "$archive" fst.o | od -An -tx1 -N4 | tr -d " \n")
-            case "$magic" in 0061736d|4243c0de) ;; *) exit 1 ;; esac
-            printf "Core archive: %s bytes; member signature: %s\n" "$(wc -c < "$archive")" "$magic"
-            sha256sum "$archive"
-            printf "Core dependency only; no extensions, full rebuild, publication, or deployment.\n"
+            emconfigure ./configure --prefix=/work/output --enable-static --disable-shared --enable-far --enable-ngram-fsts --enable-lookahead-fsts --with-pic CXX=em++ CXXFLAGS="-g0 -O2" > /tmp/configure.log 2>&1 || { tail -n 60 /tmp/configure.log; exit 1; }
+            (
+              emmake make -j2 -C src/lib libfst.la install-libLTLIBRARIES &&
+              emmake make -j2 -C src/extensions/ngram libfstngram.la install-libLTLIBRARIES &&
+              emmake make -C src/include install-nobase_includeHEADERS
+            ) > /tmp/build.log 2>&1 || { tail -n 85 /tmp/build.log; exit 1; }
+            for h in fstlib.h config.h extensions/ngram/ngram-fst.h extensions/ngram/bitmap-index.h extensions/ngram/nthbit.h; do test -s "output/include/fst/$h"; done
+            test -s output/lib/libfst.a && test -s output/lib/libfstngram.a
+            emar t output/lib/libfst.a | grep -Fx fst.o
+            emar t output/lib/libfstngram.a | grep -Fx bitmap-index.o
+            em++ -std=c++17 -O0 -Ioutput/include interface-probe.cc output/lib/libfstngram.a output/lib/libfst.a -o /tmp/interface-probe.js > /tmp/link.log 2>&1 || { tail -n 70 /tmp/link.log; exit 1; }
+            test "$(od -An -tx1 -N4 /tmp/interface-probe.wasm | tr -d " \n")" = 0061736d
+            sha256sum output/lib/libfst.a output/lib/libfstngram.a /tmp/interface-probe.wasm
+            printf "Static OpenFST headers and link interface only. No full rebuild or deployment.\n"
           '
