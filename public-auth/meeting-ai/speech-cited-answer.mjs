@@ -32,7 +32,7 @@ export function createSpeechCitedAnswer(ledger, { finalized = false, hybrid } = 
       lexical,
       vector: async (p, query) => {
         if (!await resolveSnapshot(p)) return [];
-        const rows = await hybrid.vector(p, query);
+        const rows = await hybrid.vector(p, query, { ...scope });
         return Array.isArray(rows) ? rows.filter(hit =>
           hit?.ref?.meetingId === roomId && hit.ref.generation === epoch && hit.ref.revision === revision) : [];
       },
