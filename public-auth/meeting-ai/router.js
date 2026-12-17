@@ -19,6 +19,7 @@ export function createMeetingAIRouter({fixture,dbPath,rank,vectorAdapter,fiction
  const noStore=(_req,res,next)=>{res.set("Cache-Control","no-store");next();};
  const permitted=req=>hostedPermit?true:["127.0.0.1","::1","::ffff:127.0.0.1"].includes(req.socket.remoteAddress);
  const readiness=()=>hostedPermit?.readiness()??"ready";
+ const rehearsal=hostedPermit?.evidenceMode==="lexical-fixture"?{evidenceMode:"lexical-fixture"}:{};
  router.use(noStore);
  router.get("/status",async(req,res)=>{
   if(!lifecycle||!permitted(req))return res.json({enabled:false,mode:"fictional",role:null});
@@ -28,6 +29,7 @@ export function createMeetingAIRouter({fixture,dbPath,rank,vectorAdapter,fiction
   const ready=readiness();
   if(hostedPermit&&role&&ready!=="ready")return res.json({enabled:false,mode:"fictional",role,reason:ready});
   return res.json({enabled:role!==null,mode:"fictional",role,
+    ...(role!==null?rehearsal:{}),
     ...(role==="host"&&fictionalNotesExporter?{notesRehearsal:true}:{})});
  });
  router.post("/:action",async(req,res,next)=>{
@@ -50,7 +52,7 @@ export function createMeetingAIRouter({fixture,dbPath,rank,vectorAdapter,fiction
     const arg=action==="consent"?b.decision:["approve","reject","notes-export"].includes(action)?b:b.query;
     const result=await lifecycle.invoke(res.locals.meetingAIUser,action,arg);
     if(readiness()!=="ready")return res.status(503).json({error:"staging_evidence_unavailable"});
-    return res.json({result:result??null});
+    return res.json({result:result??null,...rehearsal});
   }catch(e){
     if(errors.has(e?.message))return res.status(errors.get(e.message)).json({error:e.message});
     return res.status(503).json({error:"pilot_unavailable"});

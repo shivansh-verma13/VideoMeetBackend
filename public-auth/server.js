@@ -133,7 +133,7 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
       relayMode:"public-pilot", signalingOrigin:auth.origin, signalingTransport:"websocket-ticket",
     } : {}),
     callMode: live ? "public-pilot" : !proxied && inviteCalls ? "invite-beta" : !proxied && localDirectCalls ? "local-test" : "off",
-    ...(!proxied && pilot ? { meetingAI: { enabled: true, mode: "fictional", ...(hostedAI ? { deployment: "private-staging" } : {}) } } : {}),
+    ...(!proxied && pilot ? { meetingAI: { enabled: true, mode: "fictional", ...(hostedAI ? { deployment: "private-staging", ...(meetingAIHostedPermit.evidenceMode === "lexical-fixture" ? { evidenceMode: "lexical-fixture" } : {}) } : {}) } } : {}),
     ...(auth?.secure && auth.mongoMode !== "staging" ? {
       signupEnabled: auth.publicSignup === true && Boolean(auth.dbPath || auth.mongoUri || authStore),
       accountDeletionEnabled: auth.mongoMode === "public" && typeof authStore?.deleteAccount === "function",

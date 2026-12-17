@@ -17,6 +17,9 @@ export function verifyPrivateAiReviewEnv(env){
  for(const key of Object.keys(env))if(env[key]&&(key.startsWith("VIDEOMEET_PUBLIC_")||key.startsWith("VIDEOMEET_STAGING_")||
   key.startsWith("VIDEOMEET_NETLIFY_")||key.startsWith("VIDEOMEET_AUTH_")||key.startsWith("VIDEOMEET_BETA_")||
   key.includes("TURN_")||key==="VIDEOMEET_INVITE_BETA"))throw invalid();
+ const evidenceMode=env.VIDEOMEET_AI_PRIVATE_EVIDENCE_MODE||"atlas-fixture";
+ if(!["atlas-fixture","lexical-fixture"].includes(evidenceMode)||
+  (evidenceMode==="lexical-fixture"&&(env.VIDEOMEET_AI_ATLAS_READONLY_URI||env.VIDEOMEET_AI_ATLAS_FIXTURE_SHA256)))throw invalid();
  const hashes=[env.VIDEOMEET_AI_PRIVATE_HOST_SCRYPT,env.VIDEOMEET_AI_PRIVATE_GUEST_SCRYPT];
  if(hashes.some(x=>!secureHash.test(x??""))||hashes[0]===hashes[1])throw invalid();
  return hashes;
@@ -24,6 +27,8 @@ export function verifyPrivateAiReviewEnv(env){
 
 export function openPrivateAiReview(env,{uiDir=resolve("ui"),atlasAdapter}={}){
  const hashes=verifyPrivateAiReviewEnv(env);
+ const evidenceMode=env.VIDEOMEET_AI_PRIVATE_EVIDENCE_MODE||"atlas-fixture";
+ if(evidenceMode==="lexical-fixture"&&atlasAdapter)throw invalid();
  const dir=mkdtempSync(join(tmpdir(),"videomeet-private-ai-"));
  let store;
  try{
@@ -36,8 +41,8 @@ export function openPrivateAiReview(env,{uiDir=resolve("ui"),atlasAdapter}={}){
   const auth=readVideoMeetConfig({VIDEOMEET_AUTH_ENABLED:"true",VIDEOMEET_AUTH_ORIGIN:PRIVATE_AI_ORIGIN,
     VIDEOMEET_AUTH_DB_PATH:dbPath}).auth;
   const credentialPresent=typeof env.VIDEOMEET_AI_ATLAS_READONLY_URI==="string"&&!!env.VIDEOMEET_AI_ATLAS_READONLY_URI.trim();
-  const permit=createHostedAiPermit(()=>!credentialPresent ? "atlas_not_configured" :
-   typeof atlasAdapter?.isReady==="function"&&typeof atlasAdapter.embedLocal==="function"&&typeof atlasAdapter.search==="function"&&atlasAdapter.isReady()===true ? "ready" : "atlas_unavailable");
+  const permit=createHostedAiPermit(()=>evidenceMode==="lexical-fixture" ? "ready" : !credentialPresent ? "atlas_not_configured" :
+   typeof atlasAdapter?.isReady==="function"&&typeof atlasAdapter.embedLocal==="function"&&typeof atlasAdapter.search==="function"&&atlasAdapter.isReady()===true ? "ready" : "atlas_unavailable",{evidenceMode});
   const runtime=createVideoMeetServer({auth,uiDir},{authStore:store,meetingAIHostedPermit:permit,
    ...(credentialPresent&&atlasAdapter&&{meetingAIVector:{embedLocal:atlasAdapter.embedLocal,search:atlasAdapter.search}}),
    meetingAIFixture:{ownerId:host,participants:[host,guest],
@@ -52,7 +57,7 @@ if(process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).
  try{
   verifyPrivateAiReviewEnv(process.env);
   let atlasAdapter;
-  try {atlasAdapter=await openPinnedFixtureAdapter(process.env);}
+  try {if(process.env.VIDEOMEET_AI_PRIVATE_EVIDENCE_MODE!=="lexical-fixture")atlasAdapter=await openPinnedFixtureAdapter(process.env);}
   catch {console.warn("Private Meeting AI: pinned Atlas fixture not ready.");}
   const runtime=openPrivateAiReview(process.env,{atlasAdapter});
   runtime.server.listen(Number(process.env.PORT||5000),"0.0.0.0",()=>console.log("Private fictional Meeting AI staging listener ready."));

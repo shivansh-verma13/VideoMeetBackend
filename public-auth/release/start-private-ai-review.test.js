@@ -3,6 +3,11 @@ import assert from "node:assert/strict";
 import {randomBytes,scryptSync} from "node:crypto";
 import { once } from "node:events";
 import {request} from "node:http";
+import {createServer as secureServer,request as secureRequest} from "node:https";
+import {execFileSync} from "node:child_process";
+import {mkdtempSync,readFileSync,rmSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
 import {openPrivateAiReview,verifyPrivateAiReviewEnv} from "./start-private-ai-review.js";
 import {PRIVATE_AI_ORIGIN,createHostedAiPermit} from "../meeting-ai/private-staging-policy.js";
 import {createVideoMeetServer} from "../server.js";
@@ -21,14 +26,36 @@ test("hosted AI uses a distinct exact host and rejects production, relay and pub
  assert.throws(()=>createVideoMeetServer({}, {meetingAIHostedPermit:createHostedAiPermit(()=>"ready")}));
 });
 
-async function fixture(t,env,atlasAdapter){
+async function fixture(t,env,atlasAdapter,{tls=false}={}){
  const runtime=openPrivateAiReview(env,{uiDir:null,atlasAdapter});
  runtime.server.listen(0,"127.0.0.1");await once(runtime.server,"listening");
  t.after(()=>runtime.close());
- const port=runtime.server.address().port;
+ let port=runtime.server.address().port, ca;
+ if(tls){
+  // Exercise the expected HTTPS front door rather than relaxing cookie or
+  // hostname checks. The temporary certificate is trusted only by this test.
+  const dir=mkdtempSync(join(tmpdir(),"videomeet-tls-fixture-"));
+  t.after(()=>rmSync(dir,{force:true,recursive:true}));
+  const key=join(dir,"key.pem"),cert=join(dir,"cert.pem"),name=new URL(PRIVATE_AI_ORIGIN).hostname;
+  execFileSync("openssl",["req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj","/CN="+name,
+    "-addext","subjectAltName=DNS:"+name,"-keyout",key,"-out",cert],{stdio:"ignore"});
+  ca=readFileSync(cert);
+  const proxy=secureServer({key:readFileSync(key),cert:ca},(req,res)=>{
+   const upstream=request({host:"127.0.0.1",port:runtime.server.address().port,path:req.url,
+     method:req.method,headers:req.headers},upstreamResponse=>{
+    res.writeHead(upstreamResponse.statusCode,upstreamResponse.headers);
+    upstreamResponse.pipe(res);
+   });
+   upstream.on("error",()=>{res.writeHead(502);res.end();});
+   req.pipe(upstream);
+  });
+  proxy.listen(0,"127.0.0.1");await once(proxy,"listening");
+  port=proxy.address().port;
+  t.after(()=>new Promise(resolve=>proxy.close(resolve)));
+ }
  const call=(path,{data,cookie,host=new URL(PRIVATE_AI_ORIGIN).host,origin=PRIVATE_AI_ORIGIN}={})=>new Promise((resolve,reject)=>{
   const payload=data===undefined?null:JSON.stringify(data);
-  const r=request({host:"127.0.0.1",port,path,method:payload===null?"GET":"POST",headers:{
+  const r=(tls?secureRequest:request)({...(tls&&{ca,servername:new URL(PRIVATE_AI_ORIGIN).hostname}),host:"127.0.0.1",port,path,method:payload===null?"GET":"POST",headers:{
    Host:host,Origin:origin,Connection:"close",...(cookie&&{Cookie:cookie}),
    ...(payload!==null&&{"Content-Type":"application/json","Content-Length":Buffer.byteLength(payload)})
   }},response=>{
@@ -95,4 +122,41 @@ test("explicit test adapter can verify signed-in fictional consent and citations
  assert.equal(candidateCalls,2);
  ready=false;
  assert.equal((await ai("answer",guest,{query:"What day did the team move the moon sail launch to?"})).status,503);
+});
+
+test("private lexical fixture through HTTPS is explicitly selected, labeled, and cannot use Atlas",async t=>{
+ const env={...stage(),VIDEOMEET_AI_PRIVATE_EVIDENCE_MODE:"lexical-fixture"};
+ assert.throws(()=>verifyPrivateAiReviewEnv({...env,VIDEOMEET_AI_PRIVATE_EVIDENCE_MODE:"unknown"}));
+ assert.throws(()=>verifyPrivateAiReviewEnv({...env,VIDEOMEET_AI_ATLAS_READONLY_URI:"not-used"}));
+ assert.throws(()=>verifyPrivateAiReviewEnv({...env,VIDEOMEET_AI_ATLAS_FIXTURE_SHA256:"not-used"}));
+ assert.throws(()=>openPrivateAiReview(env,{uiDir:null,atlasAdapter:{}}));
+ const {call,login}=await fixture(t,env,undefined,{tls:true});
+ const config=(await call("/videomeet/config")).body;
+ assert.equal(config.meetingAI.evidenceMode,"lexical-fixture");
+ assert.equal(config.callMode,"off");
+ assert.equal(config.signupEnabled,false);
+ const ai=(action,cookie,data)=>call("/auth/meeting-ai/"+action,{cookie,data});
+ assert.equal((await ai("status")).status,401);
+ const [host,guest]=await Promise.all([login("fictional-ai-host"),login("fictional-ai-guest")]);
+ const status=await ai("status",host);
+ assert.equal(status.body.evidenceMode,"lexical-fixture");
+ assert.equal(status.headers["cache-control"],"no-store");
+ const query="What day did the team move the moon sail launch to?";
+ assert.equal((await ai("start",host,{})).status,409);
+ const before=await ai("before",host,{query:"venue"});
+ assert.equal(before.status,200);
+ assert.equal(before.body.result[0].source.revision,2);
+ for(const cookie of [host,guest])assert.equal((await ai("consent",cookie,{decision:true})).status,200);
+ assert.equal((await ai("start",host,{})).status,200);
+ assert.equal((await ai("answer",guest,{query})).body.result.status,"no_answer");
+ assert.equal((await ai("advanceFixture",host,{})).status,200);
+ const cited=await ai("answer",guest,{query});
+ assert.equal(cited.status,200);
+ assert.equal(cited.body.evidenceMode,"lexical-fixture");
+ assert.equal(cited.body.result.evidence[0].ref.revision,3);
+ assert.match(cited.body.result.body[0].text,/Thursday/);
+ assert.equal((await ai("notes-export",host,{proposalId:"fictional-fixture",confirmation:"copy-fictional-follow-up"})).status,404);
+ assert.equal((await ai("consent",guest,{decision:false})).status,200);
+ const withdrawn=await ai("answer",host,{query});
+ assert.ok(withdrawn.status===409 || withdrawn.body.result.status==="no_answer");
 });
