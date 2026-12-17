@@ -8,6 +8,10 @@ import { isVerifiedNetlifyRequest, readNetlifyProxyConfig } from "./netlify-prox
 import { CALL_BROWSER_ORIGIN, createNetlifyCallTickets, isDirectNetlifyWebSocket } from "./netlify-call-tickets.js";
 import { registerCallSignaling } from "./signaling.js";
 import { createMeetingAIRouter } from "./meeting-ai/router.js";
+import { createRetainedDraftComposer } from "./meeting-ai/retained-draft-composer.mjs";
+import { createLoopbackLiveAtlas } from "./meeting-ai/loopback-live-atlas.mjs";
+import { createSpeechCitedAnswer } from "./meeting-ai/speech-cited-answer.mjs";
+import { createStagingSpeechHandlers } from "./meeting-ai/staging-speech-handlers.mjs";
 import { PRIVATE_AI_ORIGIN, isHostedAiPermit } from "./meeting-ai/private-staging-policy.js";
 
 export function readVideoMeetConfig(env = process.env) {
@@ -30,7 +34,7 @@ export function readVideoMeetConfig(env = process.env) {
 }
 
 export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy = null } = {}, {
-  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal, netlifyCallPilot, meetingAIFixture, meetingAIRank, verifiedCallConsent, meetingAIVector, fictionalNotesExporter, meetingAIHostedPermit,
+  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal, netlifyCallPilot, meetingAIFixture, meetingAIRank, verifiedCallConsent, meetingAIVector, fictionalNotesExporter, meetingAIHostedPermit, loopbackSpeechLedger, loopbackSpeechHybrid, loopbackLiveAtlas, loopbackEndApprovedRecap = false,
 } = {}) {
   const pilot = meetingAIFixture && structuredClone(meetingAIFixture);
   const hostedAI = isHostedAiPermit(meetingAIHostedPermit);
@@ -47,6 +51,27 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   if (fictionalNotesExporter !== undefined && (!pilot || typeof fictionalNotesExporter !== "function")) {
     throw new Error("Notes rehearsal requires a local fictional Meeting AI fixture.");
   }
+  if (loopbackLiveAtlas !== undefined && (!loopbackSpeechLedger || loopbackSpeechHybrid !== undefined)) {
+    throw new Error("Live Atlas requires isolated loopback and a single candidate adapter.");
+  }
+  if (loopbackSpeechHybrid !== undefined && !loopbackSpeechLedger) throw new Error("Speech hybrid adapter requires isolated rehearsal.");
+  if (loopbackSpeechLedger !== undefined && (
+    !auth?.dbPath || auth.secure || auth.mongoUri || new URL(auth.origin).hostname !== "127.0.0.1" ||
+    netlifyProxy || netlifyCallPilot || relayBudget || betaCanSignal || hostedAI || pilot ||
+    typeof verifiedCallConsent?.resolveFictionalBrowserScope !== "function" ||
+    typeof verifiedCallConsent?.fictionalControl !== "function" ||
+    typeof verifiedCallConsent?.readFictionalCaptionFeed !== "function" ||
+    typeof verifiedCallConsent?.allowFictionalRecap !== "function" ||
+    typeof verifiedCallConsent?.readLatestFictionalRecap !== "function" ||
+    typeof verifiedCallConsent?.withLatestFictionalRecap !== "function" ||
+    typeof verifiedCallConsent?.withdrawLatestFictionalRecap !== "function"
+  )) {
+    throw new Error("Speech rehearsal requires isolated loopback authentication and verified fictional signaling.");
+  }
+  if (loopbackEndApprovedRecap !== false && (
+    loopbackEndApprovedRecap !== true || !loopbackSpeechLedger ||
+    typeof verifiedCallConsent?.finishFictionalRecap !== "function"
+  )) throw new Error("Intentional recap sealing requires isolated fictional speech review.");
   const root = uiDir === null ? null : realpathSync(uiDir);
   if (root && !statSync(join(root, "index.html")).isFile()) throw new Error("Expected a built VideoMeet UI.");
   if (root && auth?.dbPath) {
@@ -173,6 +198,178 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   }
   const meetingAI = createMeetingAIRouter({ fixture: pilot, dbPath: pilot ? auth.dbPath + ".meeting-ai" : null, rank: meetingAIRank, vectorAdapter: meetingAIVector, fictionalNotesExporter, hostedPermit: hostedAI ? meetingAIHostedPermit : null, sessionUser, sameOrigin });
   app.use("/auth/meeting-ai", meetingAI);
+  if (loopbackSpeechLedger !== undefined) {
+    const isLocalOrigin = (req, strict) =>
+      req.socket.remoteAddress === "127.0.0.1" && sameOrigin(req, strict);
+    const liveHybrid = loopbackLiveAtlas !== undefined
+      ? createLoopbackLiveAtlas({...loopbackLiveAtlas, ledger:loopbackSpeechLedger})
+      : loopbackSpeechHybrid;
+    const speech = createStagingSpeechHandlers({
+      enabled: true, fictionalOnly: true, sameOrigin: isLocalOrigin, sessionUser,
+      resolveCurrent: verifiedCallConsent.resolveFictionalBrowserScope, ledger: loopbackSpeechLedger, hybrid: liveHybrid,
+    });
+    const requireLocalOrigin = (req, res, next) => {
+      res.set("Cache-Control", "no-store");
+      return isLocalOrigin(req, true) ? next() : res.status(403).json({code:"forbidden"});
+    };
+    const parseSpeech = express.json({ limit: "8kb" });
+    const control = change => async (req, res) => {
+      try {
+        const user = await sessionUser(req);
+        if (!user) return res.status(401).json({code:"authentication_required"});
+        const body = req.body;
+        if (!body || typeof body !== "object" || Array.isArray(body) ||
+            Object.keys(body).length !== (change ? 3 : 0) ||
+            (change && (typeof body.roomId !== "string" || typeof body.epoch !== "string" ||
+              typeof body.granted !== "boolean"))) return res.status(400).json({code:"invalid_input"});
+        const state = await verifiedCallConsent.fictionalControl({
+          accountId:user.id, ...(change && {expected:{roomId:body.roomId,epoch:body.epoch},granted:body.granted}),
+        });
+        if (!state) return res.status(404).json({code:"speech_unavailable"});
+        const {roomId,epoch,granted,consented,fictional}=state;
+        return res.json({roomId,epoch,granted,consented,fictional});
+      } catch {
+        return res.status(503).json({code:"speech_unavailable"});
+      }
+    };
+    app.post("/meeting-ai/speech/recap-consent", requireLocalOrigin, parseSpeech, async (req, res) => {
+      try {
+        const user = await sessionUser(req);
+        if (!user) return res.status(401).json({code:"authentication_required"});
+        const b = req.body;
+        if (!b || typeof b !== "object" || Array.isArray(b) || Object.keys(b).length !== 3 ||
+            typeof b.roomId !== "string" || typeof b.epoch !== "string" || b.approveRetention !== true) {
+          return res.status(400).json({code:"invalid_input"});
+        }
+        const ok = await verifiedCallConsent.allowFictionalRecap({
+          accountId:user.id,roomId:b.roomId,epoch:b.epoch,
+        });
+        return ok ? res.json({approved:true,retentionHours:24}) : res.status(404).json({code:"speech_unavailable"});
+      } catch {
+        return res.status(503).json({code:"speech_unavailable"});
+      }
+    });
+    const retainedRecap = withdraw => async (req,res) => {
+      try {
+        const user = await sessionUser(req);
+        if (!user) return res.status(401).json({code:"authentication_required"});
+        const b = req.body;
+        const id = value => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+        if (!b || typeof b !== "object" || Array.isArray(b) || Object.keys(b).length !== (withdraw ? 3 : 0) ||
+            (withdraw && (!id(b.roomId) || !id(b.epoch) || !Number.isSafeInteger(b.revision) || b.revision < 0))) {
+          return res.status(400).json({code:"invalid_input"});
+        }
+        const result = withdraw
+          ? await verifiedCallConsent.withdrawLatestFictionalRecap(user.id, b)
+          : await verifiedCallConsent.readLatestFictionalRecap(user.id);
+        if (!result) return res.status(404).json({code:"speech_unavailable"});
+        return res.json(withdraw ? {withdrawn:true} : result);
+      } catch {
+        return res.status(503).json({code:"speech_unavailable"});
+      }
+    };
+    app.post("/meeting-ai/speech/recap", requireLocalOrigin, parseSpeech, retainedRecap(false));
+    app.post("/meeting-ai/speech/recap-withdraw", requireLocalOrigin, parseSpeech, retainedRecap(true));
+    const answerRetained = createSpeechCitedAnswer(loopbackSpeechLedger, {
+      finalized:true, hybrid:loopbackSpeechHybrid,
+    });
+    app.post("/meeting-ai/speech/retained-answer", requireLocalOrigin, parseSpeech, async (req,res) => {
+      try {
+        const user = await sessionUser(req);
+        if (!user) return res.status(401).json({code:"authentication_required"});
+        const b = req.body;
+        const id = value => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+        const expected = b && ["roomId","epoch","revision"].some(key => Object.hasOwn(b,key));
+        if (!b || typeof b !== "object" || Array.isArray(b) ||
+            Object.keys(b).length !== (expected ? 4 : 1) ||
+            typeof b.question !== "string" || !b.question.trim() || b.question.length > 250 ||
+            (expected && (!id(b.roomId) || !id(b.epoch) || !Number.isSafeInteger(b.revision) || b.revision < 0))) {
+          return res.status(400).json({code:"invalid_input"});
+        }
+        const answer = await verifiedCallConsent.withLatestFictionalRecap(
+          user.id, (principal, refs) => answerRetained(principal, refs, b.question), expected ? b : null,
+        );
+        return answer ? res.json(answer) : res.status(404).json({code:"speech_unavailable"});
+      } catch {
+        return res.status(503).json({code:"speech_unavailable"});
+      }
+    });
+    const draftRetained = createRetainedDraftComposer(loopbackSpeechLedger);
+    app.post("/meeting-ai/speech/retained-draft", requireLocalOrigin, parseSpeech, async (req,res) => {
+      try {
+        const user = await sessionUser(req);
+        if (!user) return res.status(401).json({code:"authentication_required"});
+        const b = req.body;
+        const id = value => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+        if (!b || typeof b !== "object" || Array.isArray(b) ||
+            !["brief","recap"].includes(b.kind) || Object.keys(b).length !== (b.kind === "recap" ? 4 : 1) ||
+            (b.kind === "recap" && (!id(b.roomId) || !id(b.epoch) || !Number.isSafeInteger(b.revision) || b.revision < 0))) {
+          return res.status(400).json({code:"invalid_input"});
+        }
+        const draft = await verifiedCallConsent.withLatestFictionalRecap(
+          user.id, (principal, refs) => draftRetained(principal, refs, b.kind), b.kind === "recap" ? b : null,
+        );
+        return draft ? res.json(draft) : res.status(404).json({code:"speech_unavailable"});
+      } catch {
+        return res.status(503).json({code:"speech_unavailable"});
+      }
+    });
+    app.post("/meeting-ai/speech/capability", requireLocalOrigin, parseSpeech, async (req,res) => {
+      try {
+        const user = await sessionUser(req);
+        if (!user) return res.status(401).json({code:"authentication_required"});
+        if (!req.body || typeof req.body !== "object" || Array.isArray(req.body) || Object.keys(req.body).length) {
+          return res.status(400).json({code:"invalid_input"});
+        }
+        const live = await verifiedCallConsent.fictionalControl({accountId:user.id});
+        const retained = await verifiedCallConsent.withLatestFictionalRecap(user.id, (_principal, refs) => ({
+          roomId:refs.roomId, epoch:refs.epoch, revision:refs.revision,
+        }));
+        const during = live?.consented && live.callId && Number.isSafeInteger(live.revision) ? {
+          callId:live.callId, roomId:live.roomId, epoch:live.epoch, revision:live.revision,
+        } : null;
+        const caption = live?.callId ? {callId:live.callId,roomId:live.roomId,epoch:live.epoch,
+          granted:live.granted===true,consented:live.consented===true,askedByOther:live.askedByOther===true} : null;
+        return res.json({mode:"fictional-review",accountId:user.id,caption,during,retained:retained ?? null});
+      } catch {
+        return res.status(503).json({code:"speech_unavailable"});
+      }
+    });
+    app.post("/meeting-ai/speech/caption-lease", requireLocalOrigin, parseSpeech, async (req,res) => {
+      try {
+        const user=await sessionUser(req);
+        if (!user) return res.status(401).json({code:"authentication_required"});
+        const body=req.body;
+        const id = value => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+        if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 3 ||
+            !id(body.callId) || !id(body.roomId) || !id(body.epoch)) return res.status(400).json({code:"invalid_input"});
+        const live=await verifiedCallConsent.fictionalControl({accountId:user.id});
+        if (!live?.consented || !live.granted || live.callId !== body.callId ||
+            live.roomId !== body.roomId || live.epoch !== body.epoch) return res.status(404).json({code:"speech_unavailable"});
+        const expiresAt=Math.min(now()+3500,live.callExpiresAt ?? Infinity);
+        if (expiresAt<=now()) return res.status(404).json({code:"speech_unavailable"});
+        return res.json({callId:live.callId,roomId:live.roomId,epoch:live.epoch,granted:true,allParticipants:true,expiresAt});
+      } catch { return res.status(503).json({code:"speech_unavailable"}); }
+    });
+    app.post("/meeting-ai/speech/caption-feed", requireLocalOrigin, parseSpeech, async (req,res) => {
+      try {
+        const user=await sessionUser(req);
+        if (!user) return res.status(401).json({code:"authentication_required"});
+        const body=req.body;
+        const id=value=>typeof value==="string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+        if (!body || typeof body!=="object" || Array.isArray(body) || Object.keys(body).length!==4 ||
+            !id(body.callId) || !id(body.roomId) || !id(body.epoch) ||
+            !Number.isSafeInteger(body.revision) || body.revision<0) return res.status(400).json({code:"invalid_input"});
+        const snapshot=await verifiedCallConsent.readFictionalCaptionFeed({accountId:user.id,...body});
+        return snapshot ? res.json(snapshot) : res.status(404).json({code:"speech_unavailable"});
+      } catch { return res.status(503).json({code:"speech_unavailable"}); }
+    });
+    app.post("/meeting-ai/speech/scope", requireLocalOrigin, parseSpeech, control(false));
+    app.post("/meeting-ai/speech/consent", requireLocalOrigin, parseSpeech, control(true));
+    app.post("/meeting-ai/speech/segments", requireLocalOrigin, parseSpeech, speech.append);
+    app.post("/meeting-ai/speech/revision", requireLocalOrigin, parseSpeech, speech.read);
+    app.post("/meeting-ai/speech/answer", requireLocalOrigin, parseSpeech, speech.answer);
+  }
   app.use("/auth", users);
   if (root) {
     app.use(express.static(root, { dotfiles: "deny", index: false, redirect: false }));
@@ -221,6 +418,7 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   });
   registerCallSignaling(io, {
     isEligible, now, verifiedCallConsent,
+    endApprovedReviewRecap: loopbackEndApprovedRecap ? call=>verifiedCallConsent.finishFictionalRecap(call) : undefined,
     getSharedDeadline(caller, callee) {
       const from = directBindings.get(caller);
       const to = directBindings.get(callee);

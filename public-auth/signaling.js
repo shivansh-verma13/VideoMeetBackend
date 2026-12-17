@@ -1,5 +1,5 @@
 export function registerCallSignaling(io, {
-  isEligible = () => true, getSharedDeadline = () => undefined, now = Date.now, offerTimeoutMs = 65_000, verifiedCallConsent,
+  isEligible = () => true, getSharedDeadline = () => undefined, now = Date.now, offerTimeoutMs = 65_000, verifiedCallConsent, endApprovedReviewRecap,
 } = {}) {
   const bySocket = new Map();
   const notifyConsent = (action, ...args) => {
@@ -8,21 +8,25 @@ export function registerCallSignaling(io, {
     catch { /* Only the local consent rehearsal uses this optional side channel. */ }
   };
 
-  function finish(call, reason) {
+  function finish(call, reason, intentional = false) {
     if (bySocket.get(call.caller) !== call || bySocket.get(call.callee) !== call) return;
     clearTimeout(call.offerTimer);
     clearTimeout(call.deadlineTimer);
     bySocket.delete(call.caller);
     bySocket.delete(call.callee);
-    notifyConsent("ended", call);
+    if (intentional && call.answered && !reason && typeof endApprovedReviewRecap === "function") {
+      try {
+        Promise.resolve(endApprovedReviewRecap(call)).catch(()=>notifyConsent("ended",call));
+      } catch { notifyConsent("ended",call); }
+    } else notifyConsent("ended", call);
     const payload = { callId: call.id, ...(reason && { reason }) };
     io.to(call.caller).emit("callended", payload);
     io.to(call.callee).emit("callended", payload);
   }
 
-  function end(socket, callId) {
+  function end(socket, callId, intentional = false) {
     const call = bySocket.get(socket.id);
-    if (call && call.id === callId) finish(call, expired(call) ? "expired" : undefined);
+    if (call && call.id === callId) finish(call, expired(call) ? "expired" : undefined, intentional);
   }
 
   const expired = call => call.expiresAt !== undefined && call.expiresAt <= now();
@@ -39,7 +43,7 @@ export function registerCallSignaling(io, {
   io.on("connection", (socket) => {
     socket.emit("me", socket.id);
     socket.on("disconnect", () => end(socket, bySocket.get(socket.id)?.id));
-    socket.on("endcall", (data) => end(socket, data?.callId));
+    socket.on("endcall", (data) => end(socket, data?.callId, true));
 
     socket.on("calluser", async (data, ack) => {
       const { userToCall, signalData, name, callId } = data ?? {};

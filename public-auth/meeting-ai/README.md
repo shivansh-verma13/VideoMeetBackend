@@ -37,3 +37,16 @@ fictional databases; interrupted processes can leave inaccessible fixture rows.
 The repository name is exposed neither as a route nor as an input to ranking.
 An owner can reject the current draft explicitly; reject or approve consumes
 that draft, with no persistence or outbound action.
+
+### Retained evidence in the signed-in loopback rehearsal
+
+`POST /meeting-ai/speech/retained-answer` accepts `{question}` before a future
+call (latest unanimously approved retained evidence for the signed-in
+participant) or `{roomId,epoch,revision,question}` after the current call (its
+retained evidence must match exactly). It uses the same cited, read-only
+response as `/meeting-ai/speech/answer`. Without a retained revision, with a
+stale pointer, or after withdrawal or expiry, it returns 404. Vector candidates
+are optional hints; exact transcript evidence must still be readable from the
+consent ledger and the lexical path stays available if vector retrieval fails.
+This route is loopback-only and fictional-only. It does not create Notes or
+publish any content.
