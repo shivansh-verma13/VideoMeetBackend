@@ -9,30 +9,35 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
-      - name: Verify pinned public browser and run inert loopback Worker
+      - name: Admit image-provided Chrome and run inert loopback Worker
         shell: bash
         run: |
           set -euo pipefail
           d="$(mktemp -d "$RUNNER_TEMP/caption-host.XXXXXX")"
           trap 'rm -rf "$d"' EXIT
           cd "$d"
-          cat > verify-debian-chromium.sh <<'CAPTION_PUBLIC_SOURCE_0'
+          cat > verify-runner-chrome.sh <<'CAPTION_PUBLIC_SOURCE_0'
           #!/usr/bin/env bash
-          # Test only; never install/update system packages or sandbox flags.
+          # Read-only admission of the browser already in this exact GitHub runner image.
           set -euo pipefail
-          d="${1:?temporary browser workspace}"
-          test -d "$d"
-          v='156.0.8078.149-1~deb13u1'
-          base=https://deb.debian.org/debian-security/pool/updates/main/c/chromium
-          cd "$d"
-          curl -fsS --proto '=https' --max-time 70 --max-filesize 31684904 "$base/chromium-common_${v}_amd64.deb" -o common.deb
-          curl -fsS --proto '=https' --max-time 100 --max-filesize 69380648 "$base/chromium-headless-shell_${v}_amd64.deb" -o headless.deb
-          printf '%s\n' 'e2fc6da8ca5ca6687f22335ab1033a345b8ca5e9035c51f35b7ba5c4e97110e3  common.deb' '69e83eee93fb1d87e8a8886f8730fc1749c1179d5560fe1fddd6d91b43e6a267  headless.deb' | sha256sum --check
-          mkdir tree
-          dpkg-deb -x common.deb tree
-          dpkg-deb -x headless.deb tree
-          b="$PWD/tree/usr/lib/chromium/chromium-headless-shell"
-          test "$("$b" --version)" = 'Chromium 156.0.8078.149'
+          if [[ ${ImageOS:-} != ubuntu24 || ${ImageVersion:-} != 20261129.29.1 ]]; then
+            printf 'Unreviewed host runner image: %s %s\n' "${ImageOS:-unset}" "${ImageVersion:-unset}" >&2
+            exit 3
+          fi
+          b=/usr/bin/google-chrome
+          native=/opt/google/chrome/chrome
+          sandbox=/opt/google/chrome/chrome-sandbox
+          test "$(realpath "$b")" = /opt/google/chrome/google-chrome
+          for f in "$b" "$native" "$sandbox"; do test -x "$f"; done
+          test "$(dpkg-query -W -f='${Status}' google-chrome-stable)" = 'install ok installed'
+          test "$(dpkg-query -S "$native")" = "google-chrome-stable: $native"
+          test "$(dpkg-query -S "$sandbox")" = "google-chrome-stable: $sandbox"
+          test "$("$b" --product-version)" = 158.0.8127.88
+          if ! deps="$(ldd "$native")" || grep -Fq 'not found' <<<"$deps"; then
+            printf '%s\n' "$deps" >&2
+            exit 4
+          fi
+          sha256sum "$native" "$sandbox"
           CAPTION_PUBLIC_SOURCE_0
           cat > stage-playwright.sh <<'CAPTION_PUBLIC_SOURCE_1'
           #!/usr/bin/env bash
@@ -93,7 +98,7 @@ jobs:
           let b;
           try {
             b=await chromium.launch({headless:true,chromiumSandbox:true,executablePath:process.env.VERIFIED_CHROMIUM_PATH});
-            assert.equal(b.version(),'156.0.8078.149');
+            assert.equal(b.version(),'158.0.8127.88');
             const context=await b.newContext({permissions:[]});
             const origin='http://127.0.0.1:'+server.address().port;
             const outside=[];
@@ -112,12 +117,12 @@ jobs:
             await new Promise(done=>server.close(done));
           }
           CAPTION_PUBLIC_SOURCE_3
-          printf '%s\n' '218786de68d7ff1a1b9faf0e09893691992dd5c83442ee243dcba95910d9e6ee  verify-debian-chromium.sh' '46adf227b30a5757e20eaac7f1bf6ce5eb453d58b8604f4ae4897153870b0514  stage-playwright.sh' 'b2b7ee53917fc6c018c7139c57b9334bf10de78d370f5bfcc6b477c681950bd7  run-loopback-only.sh' '3dad4dcf8fca95c31b63f6c012e1003966dc0a972066f31a346600aed6b38521  browser-admission.mjs' | sha256sum --check
-          mkdir browser tools
-          bash verify-debian-chromium.sh "$d/browser"
+          printf '%s\n' 'c45f454a38440a70e2f88d48f31ca4fd0a3008e458b2a0917d7973e8c09d1374  verify-runner-chrome.sh' '46adf227b30a5757e20eaac7f1bf6ce5eb453d58b8604f4ae4897153870b0514  stage-playwright.sh' 'b2b7ee53917fc6c018c7139c57b9334bf10de78d370f5bfcc6b477c681950bd7  run-loopback-only.sh' '808e4516455e678e114f58c49cdb84a7ebc6b475e033a5b49bf7fb2657a0f29e  browser-admission.mjs' | sha256sum --check
+          bash verify-runner-chrome.sh
+          mkdir tools
           bash stage-playwright.sh "$d/tools"
           export PLAYWRIGHT_ENTRY="$d/tools/node_modules/playwright/index.mjs"
-          export VERIFIED_CHROMIUM_PATH="$d/browser/tree/usr/lib/chromium/chromium-headless-shell"
+          export VERIFIED_CHROMIUM_PATH=/usr/bin/google-chrome
           node --check browser-admission.mjs
           bash run-loopback-only.sh "$(command -v node)" "$d/browser-admission.mjs"
           echo 'Host sandbox admission only. No compilation, models, speech, uploads, or deployment.'
