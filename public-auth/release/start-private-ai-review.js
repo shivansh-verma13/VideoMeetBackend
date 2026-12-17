@@ -48,7 +48,11 @@ export function openPrivateAiReview(env,{uiDir=resolve("ui"),atlasAdapter}={}){
    meetingAIFixture:{ownerId:host,participants:[host,guest],
     prior:{ownerId:host,dataset:"fictional",consent:"granted",revision:2,segments:[
      {meetingId:"past",segmentId:"venue",text:"The venue shortlist had two names."}]},
-    current:stagingVectorRecord}});
+    current:evidenceMode==="lexical-fixture" ? {
+      ...stagingVectorRecord,revision:4,segments:[...stagingVectorRecord.segments,{
+        meetingId:"today",segmentId:"launch-check",text:"Action: verify the fictional moon sail launch checklist."
+      }],
+    } : stagingVectorRecord}});
   return {...runtime,async close(){try{await runtime.close();}finally{try{await atlasAdapter?.close?.();}finally{rmSync(dir,{force:true,recursive:true});}}}};
  }catch(e){store?.close();rmSync(dir,{force:true,recursive:true});throw e;}
 }
