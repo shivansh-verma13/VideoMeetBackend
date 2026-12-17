@@ -53,7 +53,9 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     netlifyProxy || netlifyCallPilot || relayBudget || betaCanSignal || hostedAI || pilot ||
     typeof verifiedCallConsent?.resolveFictionalBrowserScope !== "function" ||
     typeof verifiedCallConsent?.fictionalControl !== "function" ||
-    typeof verifiedCallConsent?.allowFictionalRecap !== "function"
+    typeof verifiedCallConsent?.allowFictionalRecap !== "function" ||
+    typeof verifiedCallConsent?.readLatestFictionalRecap !== "function" ||
+    typeof verifiedCallConsent?.withdrawLatestFictionalRecap !== "function"
   )) {
     throw new Error("Speech rehearsal requires isolated loopback authentication and verified fictional signaling.");
   }
@@ -229,6 +231,27 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
         return res.status(503).json({code:"speech_unavailable"});
       }
     });
+    const retainedRecap = withdraw => async (req,res) => {
+      try {
+        const user = await sessionUser(req);
+        if (!user) return res.status(401).json({code:"authentication_required"});
+        const b = req.body;
+        const id = value => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+        if (!b || typeof b !== "object" || Array.isArray(b) || Object.keys(b).length !== (withdraw ? 3 : 0) ||
+            (withdraw && (!id(b.roomId) || !id(b.epoch) || !Number.isSafeInteger(b.revision) || b.revision < 0))) {
+          return res.status(400).json({code:"invalid_input"});
+        }
+        const result = withdraw
+          ? await verifiedCallConsent.withdrawLatestFictionalRecap(user.id, b)
+          : await verifiedCallConsent.readLatestFictionalRecap(user.id);
+        if (!result) return res.status(404).json({code:"speech_unavailable"});
+        return res.json(withdraw ? {withdrawn:true} : result);
+      } catch {
+        return res.status(503).json({code:"speech_unavailable"});
+      }
+    };
+    app.post("/meeting-ai/speech/recap", requireLocalOrigin, parseSpeech, retainedRecap(false));
+    app.post("/meeting-ai/speech/recap-withdraw", requireLocalOrigin, parseSpeech, retainedRecap(true));
     app.post("/meeting-ai/speech/scope", requireLocalOrigin, parseSpeech, control(false));
     app.post("/meeting-ai/speech/consent", requireLocalOrigin, parseSpeech, control(true));
     app.post("/meeting-ai/speech/segments", requireLocalOrigin, parseSpeech, speech.append);

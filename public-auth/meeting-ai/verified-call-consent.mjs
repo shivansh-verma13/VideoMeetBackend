@@ -4,9 +4,11 @@
 import {randomUUID} from "node:crypto";
 const id = v => typeof v === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(v);
 
-export function createVerifiedCallConsent({ledger, findVerifiedScope}) {
+export function createVerifiedCallConsent({ledger, findVerifiedScope, now = Date.now}) {
   if (!ledger || typeof findVerifiedScope !== "function") throw Error("verified_scope_required");
   const live = new Map();
+  const latestFinalized = new Map();
+  const retentionMs = 24 * 60 * 60 * 1000;
 
   function answered(call, caller, callee) {
     const accounts = [caller?.data?.userId, callee?.data?.userId];
@@ -119,7 +121,18 @@ export function createVerifiedCallConsent({ledger, findVerifiedScope}) {
     const scope = { tenantId: entry.tenantId, roomId: entry.roomId, epoch: current?.epoch };
     try {
       const revision = current && await ledger.finishForPostCallRecap(scope);
-      if (revision !== null && Number.isSafeInteger(revision)) return { ...scope, revision };
+      if (revision !== null && Number.isSafeInteger(revision)) {
+        const refs = { ...scope, revision };
+        const expiresAt = now() + retentionMs;
+        for (const accountId of entry.accounts) {
+          latestFinalized.delete(accountId);
+          latestFinalized.set(accountId, { refs, expiresAt });
+        }
+        // This is only a bounded, process-local pointer. Ledger authorization
+        // and expiry still apply on each read, and nothing is listable globally.
+        while (latestFinalized.size > 1000) latestFinalized.delete(latestFinalized.keys().next().value);
+        return refs;
+      }
       // Also clears active text if the epoch changed during completion.
       await ledger.setRoom({ ...scope, roster:[], rosterSequence:++entry.seq });
       return null;
@@ -128,5 +141,31 @@ export function createVerifiedCallConsent({ledger, findVerifiedScope}) {
       throw error;
     }
   }
-  return {answered,ended,authorize,setConsent,read,resolveCurrentFictional,fictionalControl,resolveFictionalBrowserScope,allowFictionalRecap,finishFictionalRecap};
+  async function readLatestFictionalRecap(accountId) {
+    if (!id(accountId)) return null;
+    const pointer = latestFinalized.get(accountId);
+    if (!pointer) return null;
+    const {refs, expiresAt} = pointer;
+    if (expiresAt <= now()) {
+      latestFinalized.delete(accountId);
+      return null;
+    }
+    const result = await ledger.readFinalizedSpeech({tenantId:refs.tenantId, accountId}, refs);
+    if (!result || latestFinalized.get(accountId) !== pointer) return null;
+    return { roomId:refs.roomId, epoch:refs.epoch, revision:result.revision,
+      evidence:result.segments.map(({segmentId,text}) => ({segmentId,text})) };
+  }
+  async function withdrawLatestFictionalRecap(accountId, expected) {
+    if (!id(accountId)) return false;
+    const pointer = latestFinalized.get(accountId);
+    if (!pointer || pointer.expiresAt <= now() || pointer.refs.roomId !== expected.roomId ||
+        pointer.refs.epoch !== expected.epoch || pointer.refs.revision !== expected.revision) return false;
+    const ok = await ledger.withdrawPostCallRecap({tenantId:pointer.refs.tenantId,accountId}, pointer.refs);
+    if (ok) for (const [id, other] of latestFinalized) {
+      if (other.refs === pointer.refs) latestFinalized.delete(id);
+    }
+    return ok;
+  }
+
+  return {readLatestFictionalRecap,withdrawLatestFictionalRecap,answered,ended,authorize,setConsent,read,resolveCurrentFictional,fictionalControl,resolveFictionalBrowserScope,allowFictionalRecap,finishFictionalRecap};
 }

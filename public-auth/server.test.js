@@ -454,10 +454,10 @@ test("two signed-in rehearsal panels share consent through real HTTP", {
   const verified = createVerifiedCallConsent({ ledger, async findVerifiedScope(accountIds) {
     return { tenantId:"panel-fixture", accountIds, fictional:true };
   } });
-  let resolved;
+  let resolved, callRef;
   const roomReady = new Promise(resolve => { resolved = resolve; });
   const server = await testServer(t, { loopbackSpeechLedger:ledger, verifiedCallConsent:{
-    ...verified, async answered(...args) { const room = await verified.answered(...args); resolved(room); return room; },
+    ...verified, async answered(...args) { callRef=args[0]; const room = await verified.answered(...args); resolved(room); return room; },
   } });
   const [a,b,e] = await Promise.all(["panel-first","panel-second","panel-outsider"].map(server.signup));
   const caller=server.client(a), callee=server.client(b);
@@ -480,8 +480,8 @@ test("two signed-in rehearsal panels share consent through real HTTP", {
       },
     });
     t.after(()=>{view.close();dom.window.close();});
-    const [consent,refresh,add,ask,retention]=root.querySelectorAll("button");
-    return {root,consent,refresh,add,ask,retention,requests};
+    const [consent,refresh,add,ask,retention,load,withdraw]=root.querySelectorAll("button");
+    return {root,consent,refresh,add,ask,retention,load,withdraw,requests};
   }
   async function until(check) {
     const deadline=Date.now()+2500;
@@ -526,6 +526,29 @@ test("two signed-in rehearsal panels share consent through real HTTP", {
   assert.equal(first.add.disabled,true);
   assert.equal(first.retention.disabled,true);
   assert.doesNotMatch(first.root.textContent,/Your approval was recorded/);
+  await click(first,first.consent);
+  await click(second);
+  await click(second,second.consent);
+  await click(first);
+  await click(first,first.add);
+  await click(first,first.retention);
+  await click(second,second.retention);
+  await click(first,first.load);
+  assert.match(first.root.textContent,/No retained recap/);
+  assert.ok(await verified.finishFictionalRecap(callRef));
+  await click(outsider,outsider.load);
+  assert.match(outsider.root.textContent,/No retained recap/);
+  for (const view of [first,second]) {
+    await click(view,view.load);
+    assert.match(view.root.textContent,/Approved fictional transcript evidence/);
+    assert.match(view.root.querySelector("blockquote").textContent,/Thursday/);
+  }
+  await click(second,second.withdraw);
+  assert.match(second.root.textContent,/Recap removed for both participants/);
+  await click(first,first.load);
+  assert.match(first.root.textContent,/No retained recap/);
+  assert.equal(first.root.querySelector("blockquote"),null);
+
   const ended=next(callee,"callended");
   caller.emit("endcall",{callId:"panel-fixture-call"});
   await ended;
@@ -578,10 +601,28 @@ test("fictional retention approval uses the signed-in participant, without expos
     assert.deepEqual(await response.json(),{approved:true,retentionHours:24});
   }
   assert.equal((await post("finish",a,scope)).status,404);
+  assert.equal((await post("recap",a,{})).status,404);
   const sealed=await verified.finishFictionalRecap(callRef);
   assert.deepEqual(sealed,{tenantId:"retention-fixture",...scope,revision});
   assert.equal((await post("recap-consent",b,approval)).status,404);
   const user=(await (await server.auth("session",{cookie:b,method:"GET"})).json()).user;
   const finalized=await ledger.readFinalizedSpeech({tenantId:sealed.tenantId,accountId:user.id},sealed);
   assert.equal(finalized.segments[0].text,line);
+  assert.equal((await post("recap",null,{})).status,401);
+  assert.equal((await post("recap",a,{},"https://unrelated.invalid")).status,403);
+  assert.equal((await post("recap",e,{})).status,404);
+  assert.equal((await post("recap",a,{tenantId:sealed.tenantId})).status,400);
+  for (const cookie of [a,b]) {
+    const response=await post("recap",cookie,{});
+    assert.equal(response.status,200);
+    assert.equal(response.headers.get("Cache-Control"),"no-store");
+    assert.deepEqual(await response.json(),{...scope,revision,evidence:[
+      {segmentId:finalized.segments[0].segmentId,text:line},
+    ]});
+  }
+  assert.equal((await post("recap-withdraw",e,{...scope,revision})).status,404);
+  assert.equal((await post("recap-withdraw",a,{...scope,revision:revision+1})).status,404);
+  assert.deepEqual(await (await post("recap-withdraw",a,{...scope,revision})).json(),{withdrawn:true});
+  for (const cookie of [a,b]) assert.equal((await post("recap",cookie,{})).status,404);
+  assert.equal(await ledger.readFinalizedSpeech({tenantId:sealed.tenantId,accountId:user.id},sealed),null);
 });
