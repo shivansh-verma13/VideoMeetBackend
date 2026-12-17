@@ -1504,7 +1504,9 @@ jobs:
               try{
                 address=native._malloc(pcm.byteLength);
                 if(!address||address%4||address/4+pcm.length>native.HEAPF32.length)throw Error('Invalid native buffer');
-                native.HEAPF32.set(pcm,address/4);
+                // WebAudio uses normalized floats; Vosk's native float overload
+                // expects the same sample amplitude as signed 16-bit PCM.
+                for(let i=0;i<pcm.length;i++)native.HEAPF32[address/4+i]=Math.min(32767,pcm[i]*32768);
                 const final=recognizer.AcceptWaveform(address,pcm.length);
                 const raw=final?recognizer.Result():recognizer.PartialResult();
                 if(typeof raw!=='string'||raw.length>MAX_REPLY)throw Error('Invalid native reply');
@@ -1685,7 +1687,7 @@ jobs:
             "uncompressedBytes": 70898967
           }
           CAPTION_SPEECH_FIXTURE_10
-          printf '%s\n' '482770caf31610df9cbbf82fcbb39c64caa59f179ecb04d2ae2151d6c3f1a48a  stage-fixtures.py' '4ac9823d34c2107a409fdbb248d445837835f969c95e86b0462851a8f9a56d4a  speaker-a-negation.zlib.b64' 'e7d1def42e999aca1178dc796f5e2f4635acf6efee8020732f11a041620fb746  smoke-strict-worker.mjs' '230e184b2ecc6219a114cb3048e3fcfbc39be43a78e2d0a1f3c484c8b816e8ab  caption-oracle-fixtures.json' 'd395ba9f2de279c920a1983d1a47f1222ca91b6266a45819c84f5897827b1458  evidence/caption-oracle-fixtures-receipt.json' '8de1492d04461786c57e02a7a5af9c536d754bc26167428ac8c937e9e31a27e0  model-file-loader.mjs' 'eada94eba9610be84db18b129f4b814957d0702e90f7e01ae7d149369199eb84  model-memfs.mjs' '25d2dcd6472f583f0cfc30b02a3cefadff8895d0d65ded17ec93463f4596b65c  archive-free-worker.mjs' '8445aca9bc803dbeaa80926bf99f148d3614704888a8dd845e0b61e14dc69198  audit-full-worker-artifacts.mjs' '575f5077e3212f7b133f66bfcc7660bb29b737b37dc99862815814d8b2cb45e7  caption-oracle.mjs' 'c5873367b46a95a1ebbbcffd1f890a3b1568801ae76da56e25a98d82c28cd85c  evidence/vosk-model-file-inventory.json' | sha256sum --check
+          printf '%s\n' '482770caf31610df9cbbf82fcbb39c64caa59f179ecb04d2ae2151d6c3f1a48a  stage-fixtures.py' '4ac9823d34c2107a409fdbb248d445837835f969c95e86b0462851a8f9a56d4a  speaker-a-negation.zlib.b64' 'e7d1def42e999aca1178dc796f5e2f4635acf6efee8020732f11a041620fb746  smoke-strict-worker.mjs' '230e184b2ecc6219a114cb3048e3fcfbc39be43a78e2d0a1f3c484c8b816e8ab  caption-oracle-fixtures.json' 'd395ba9f2de279c920a1983d1a47f1222ca91b6266a45819c84f5897827b1458  evidence/caption-oracle-fixtures-receipt.json' '8de1492d04461786c57e02a7a5af9c536d754bc26167428ac8c937e9e31a27e0  model-file-loader.mjs' 'eada94eba9610be84db18b129f4b814957d0702e90f7e01ae7d149369199eb84  model-memfs.mjs' '053c4a98ccefcc6668dbf26f15b679f91d9a0332549109be7caaf4ab1b53c233  archive-free-worker.mjs' '8445aca9bc803dbeaa80926bf99f148d3614704888a8dd845e0b61e14dc69198  audit-full-worker-artifacts.mjs' '575f5077e3212f7b133f66bfcc7660bb29b737b37dc99862815814d8b2cb45e7  caption-oracle.mjs' 'c5873367b46a95a1ebbbcffd1f890a3b1568801ae76da56e25a98d82c28cd85c  evidence/vosk-model-file-inventory.json' | sha256sum --check
           curl -fsS --proto '=https' --max-time 80 --max-filesize 41205931 'https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip' -o official-model.zip
           python3 stage-fixtures.py
           openssl req -x509 -newkey rsa:2048 -sha256 -days 1 -nodes -subj '/CN=localhost' -keyout loopback.key -out loopback.crt >/dev/null 2>&1
