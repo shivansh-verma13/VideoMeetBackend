@@ -33,9 +33,10 @@ jobs:
           set -euo pipefail
           d="$RUNNER_TEMP/caption-source/clapack-wasm-a24a1c96415b1f39053be724012512d02bef904d"
           docker pull --platform linux/amd64 "$IMAGE"
-          docker run --rm --platform linux/amd64 --network none --cap-drop ALL --security-opt=no-new-privileges --read-only --pids-limit 256 --memory 3g --tmpfs /tmp:rw,nosuid,nodev,size=256m -e HOME=/tmp -e LANG=C -e TZ=UTC -e SOURCE_DATE_EPOCH=1609459200 -v "$d:/work:rw" -w /work --entrypoint /bin/sh "$IMAGE" -ec '
+          docker run --rm --platform linux/amd64 --network none --cap-drop ALL --security-opt=no-new-privileges --read-only --user "$(id -u):$(id -g)" --pids-limit 256 --memory 3g --tmpfs /tmp:rw,nosuid,nodev,size=256m -e HOME=/tmp -e LANG=C -e TZ=UTC -e SOURCE_DATE_EPOCH=1609459200 -v "$d:/work:rw" -w /work --entrypoint /bin/sh "$IMAGE" -ec '
             emcc --version
-            make -j2 libf2c blas cblas clapack > /tmp/build.log 2>&1 || { tail -n 70 /tmp/build.log; exit 1; }
+            test -w /work && test -w /work/libf2c
+            make libf2c blas cblas clapack > /tmp/build.log 2>&1 || { tail -n 70 /tmp/build.log; exit 1; }
             find . -name "*.a" -type f -print0 | sort -z | xargs -0 -r sha256sum
             test -s libf2c/libf2c.a
             test -s f2c_BLAS-3.8.0/blas.a
