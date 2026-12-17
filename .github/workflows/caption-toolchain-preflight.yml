@@ -25,7 +25,7 @@ jobs:
           test "$(git hash-object kaldi.patch)" = 7f400c821fdfbbbe359348238a75c36a3641734b
           mkdir patch-only
           (cd patch-only; git apply --include=tools/openfst.patch ../kaldi.patch)
-          test "$(git hash-object patch-only/tools/openfst.patch | cut -c1-9)" = 3d016dc28
+          test "$(git hash-object patch-only/tools/openfst.patch)" = 80d607fdd02f00274f4d7026619273d34aa973cc
           tar --no-same-owner --no-same-permissions -xzf openfst.tar.gz
           cd openfst-30e2df4484a1b263a6303f3c83146db063ebaa20
           test "$(git hash-object configure.ac)" = 9ab882429211cccdc4763fa3e7c60f20a2dd1173
@@ -33,7 +33,7 @@ jobs:
           test "$(git hash-object src/lib/Makefile.am)" = ca8b662af452629a828e596341a8c36cfec12301
           git apply --check ../patch-only/tools/openfst.patch
           git apply ../patch-only/tools/openfst.patch
-          test "$(git hash-object configure.ac | cut -c1-7)" = 94ff482
+          test "$(git hash-object configure.ac)" = 94ff4824c1544c3ab2d767750f0489bc4c324a57
       - name: Configure and compile only core OpenFST static library offline
         shell: bash
         run: |
