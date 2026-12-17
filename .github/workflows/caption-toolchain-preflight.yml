@@ -1,4 +1,4 @@
-name: Caption archive-free binding compile preflight
+name: Caption archive-free strict full link review
 on:
   push:
     branches: [review/video-caption-toolchain-preflight-20261217]
@@ -7,7 +7,7 @@ permissions: {}
 jobs:
   inspect:
     runs-on: ubuntu-24.04
-    timeout-minutes: 6
+    timeout-minutes: 24
     env:
       IMAGE: docker.io/dockcross/web-wasm@sha256:12e12d874649d17e231c76995556e60f7ecca44633f8689022a98d5e75d3ce4d
     steps:
@@ -83,26 +83,99 @@ jobs:
           PY
           python3 port-native-binding.py bindings.cc port/src/bindings.cc
           printf '%s\n' '26296e3bd1558f1c4498b10ca45bdedc4766b4074560d2d85f473301cfb59865  port/src/bindings.cc' | sha256sum --check
-      - name: Compile two translation units offline without rebuilding numerical libraries
+      - name: Stage verified numerical source only
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/caption-openfst-source"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 60 --max-filesize 15000000 'https://gitlab.inria.fr/multispeech/kaldi.web/clapack-wasm/-/archive/a24a1c96415b1f39053be724012512d02bef904d/clapack-wasm-a24a1c96415b1f39053be724012512d02bef904d.tar.gz' -o clapack.tar.gz
+          printf '%s\n' 'fb723787ac81466363737b5323ac08f33e376f845ecbca6232d957d6487dae0b  clapack.tar.gz' | sha256sum --check
+          tar --no-same-owner --no-same-permissions -xzf clapack.tar.gz
+          rm clapack.tar.gz
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 30 --max-filesize 2500000 'https://raw.githubusercontent.com/ccoreilly/vosk-browser/4b8eb257503108d96819854d3984372903c2259e/builder/clapack-wasm.patch' -o clapack.patch
+          test "$(wc -c < clapack.patch)" -eq 2376825
+          test "$(git hash-object clapack.patch)" = aa011915282a5505b5da3ccf34c8f0f1f7f6f316
+          cd clapack-wasm-a24a1c96415b1f39053be724012512d02bef904d
+          git apply --check ../clapack.patch
+          git apply ../clapack.patch
+      - name: Build pinned prerequisites and link archive-free worker offline
         shell: bash
         run: |
           set -euo pipefail
           d="$RUNNER_TEMP/caption-openfst-source"
           docker pull --platform linux/amd64 "$IMAGE"
-          docker run --rm --platform linux/amd64 --network none --cap-drop ALL --security-opt=no-new-privileges --read-only --user "$(id -u):$(id -g)" --pids-limit 256 --memory 3g --tmpfs /tmp:rw,nosuid,nodev,size=256m -e HOME=/tmp -e LANG=C -e TZ=UTC -e SOURCE_DATE_EPOCH=1609459200 -v "$d:/work:rw" -w /work --entrypoint /bin/sh "$IMAGE" -ec '
+          docker run --rm --platform linux/amd64 --network none --cap-drop ALL --security-opt=no-new-privileges --read-only --user "$(id -u):$(id -g)" --pids-limit 256 --memory 3g --tmpfs /tmp:rw,nosuid,nodev,size=256m -e HOME=/tmp -e LANG=C -e TZ=UTC -e SOURCE_DATE_EPOCH=1609459200 -v "$d:/work:rw" -w /work --entrypoint /bin/bash "$IMAGE" -euc '
+            set -o pipefail
             emcc --version | grep -F "2.0.29 (28ca7fb7ce895b21013212e4644a5794a15a76f9)"
-            cd openfst-30e2df4484a1b263a6303f3c83146db063ebaa20
-            autoreconf -i > /tmp/autoreconf.log 2>&1 || { tail -n 55 /tmp/autoreconf.log; exit 1; }
-            emconfigure ./configure --prefix=/work/openfst-prefix --enable-static --disable-shared --enable-ngram-fsts --with-pic CXX=em++ CXXFLAGS="-g0 -O2" > /tmp/fst-configure.log 2>&1 || { tail -n 55 /tmp/fst-configure.log; exit 1; }
-            emmake make -C src/include install-nobase_includeHEADERS > /tmp/fst-head.log 2>&1 || { tail -n 55 /tmp/fst-head.log; exit 1; }
-            test -s /work/openfst-prefix/include/fst/config.h
-            cd /work
             k=/work/kaldi-6417ac1dece94783e80dfbac0148604685d27579
-            for target in port/src/bindings.cc port/vosk/src/vosk_api.cc; do
-              object=/tmp/$(basename "$target" .cc).o
-              em++ -std=c++17 -O1 -DHAVE_CLAPACK -DKALDI_DOUBLEPRECISION=0 -I"$k/src" -I"$k/tools/CLAPACK" -I/work/openfst-prefix/include -c "$target" -o "$object"
-              test "$(od -An -tx1 -N4 "$object" | tr -d " \n")" = 0061736d
-              sha256sum "$object"
+            n=/work/clapack-wasm-a24a1c96415b1f39053be724012512d02bef904d
+            p="$k/tools/openfst"
+            test ! -e "$p"
+            date -u
+            echo "::group::OpenFST configured static core/ngram"
+            cd /work/openfst-30e2df4484a1b263a6303f3c83146db063ebaa20
+            autoreconf -i > /tmp/autoreconf.log 2>&1 || { tail -n 55 /tmp/autoreconf.log; exit 1; }
+            emconfigure ./configure --prefix="$p" --enable-static --disable-shared --enable-far --enable-ngram-fsts --enable-lookahead-fsts --with-pic CXX=em++ CXXFLAGS="-g0 -O2" > /tmp/fst-configure.log 2>&1 || { tail -n 55 /tmp/fst-configure.log; exit 1; }
+            (
+              emmake make -j2 -C src/lib libfst.la install-libLTLIBRARIES &&
+              emmake make -j2 -C src/extensions/ngram libfstngram.la install-libLTLIBRARIES &&
+              emmake make -C src/include install-nobase_includeHEADERS
+            ) > /tmp/fst-build.log 2>&1 || { tail -n 70 /tmp/fst-build.log; exit 1; }
+            test -s "$p/include/fst/types.h"
+            sha256sum "$p/lib/libfst.a" "$p/lib/libfstngram.a"
+            echo "::endgroup::"
+            date -u
+            echo "::group::Numerical archive hashes"
+            cd "$n"
+            make libf2c blas cblas clapack > /tmp/numerical.log 2>&1 || { tail -n 70 /tmp/numerical.log; exit 1; }
+            printf "%s\n" \
+              "ba5371f12fbee98fad480487b154d13efbcc204f27c11aff1f54dbf4ff42fd0b  CLAPACK-3.2.1/lapack.a" \
+              "f63489e0bad736f556ce68680e48766739fbbbf6fca85062093a9b5840ef62ed  CLAPACK-3.2.1/libcblaswr.a" \
+              "0d60ee7a46ff808401c2ca0001f68d37ee8625168a8d0f2509c02a3b5c8ea7c1  CBLAS/lib/cblas.a" \
+              "060bc4e0ff760e819a282df2c242751cbee62e98ccdb96a9c672342c4d716dbf  f2c_BLAS-3.8.0/blas.a" \
+              "4ca0d3ed6b8fb627220ee4b263a858e76c7e59aedc81f9ddc1566d7ad7b0f2b9  libf2c/libf2c.a" | sha256sum --check
+            echo "::endgroup::"
+            date -u
+            echo "::group::Kaldi relocatable inputs"
+            cd "$k/src"
+            CC=emcc CXX=em++ CXXFLAGS=-O3 LDFLAGS=-O3 emconfigure ./configure --use-cuda=no --static --static-fst=yes --fst-version=1.8.0 --clapack-root="$n/CLAPACK-3.2.1" --fst-root="$p" > /tmp/kaldi-configure.log 2>&1 || { tail -n 70 /tmp/kaldi-configure.log; exit 1; }
+            for t in base matrix util cudamatrix tree fstext gmm hmm lat lm transform chain decoder feat ivector nnet2 nnet3 online2; do
+              # Relocatable object rule only; final linkage below rejects every undefined symbol.
+              EMMAKEN_CFLAGS="-r -s ERROR_ON_UNDEFINED_SYMBOLS=0 -Wl,--allow-undefined" emmake make -j2 -C "$t" CC=emcc CXX=em++ "kaldi-$t.bc" > /tmp/kaldi-build.log 2>&1 || { tail -n 70 /tmp/kaldi-build.log; exit 1; }
+              name="$t/kaldi-$t.bc"
+              test -s "$name"
+              magic=$(od -An -tx1 -N4 "$name" | tr -d " \n")
+              case "$magic" in 0061736d|4243c0de) ;; *) exit 4;; esac
+              sha256sum "$name"
             done
-            printf "\nCompile-only gate; no strict link, worker payload, upload, or deployment.\n"
+            echo "::endgroup::"
+            date -u
+            echo "::group::Strict linker"
+            # The wrapper names these 16 inputs. Extra chain/nnet2 are staged, but
+            # unresolved strict symbols must be reviewed before changing link inputs.
+            libs=()
+            for t in base cudamatrix decoder feat fstext gmm hmm ivector lat lm matrix nnet3 online2 transform tree util; do libs+=("$k/src/$t/kaldi-$t.bc"); done
+            libs+=("$n/CLAPACK-3.2.1/lapack.a" "$n/CLAPACK-3.2.1/libcblaswr.a" "$n/CBLAS/lib/cblas.a" "$n/f2c_BLAS-3.8.0/blas.a" "$n/libf2c/libf2c.a" "$p/lib/libfst.a" "$p/lib/libfstngram.a")
+            cd /work
+            mkdir strict-out
+            objs=()
+            for s in port/src/bindings.cc port/vosk/src/recognizer.cc port/vosk/src/model.cc port/vosk/src/spk_model.cc port/vosk/src/vosk_api.cc port/vosk/src/language_model.cc; do
+              name=$(basename "$s" .cc)
+              em++ -std=c++17 -O2 -Wno-unused-function -DHAVE_CLAPACK -DKALDI_DOUBLEPRECISION=0 -I"$k/tools/CLAPACK" -I"$k/src" -I"$p/include" -c "$s" -o "strict-out/$name.o"
+              objs+=("strict-out/$name.o")
+            done
+            em++ --bind -O2 "${objs[@]}" "${libs[@]}" \
+              -s ERROR_ON_UNDEFINED_SYMBOLS=1 -s ALLOW_MEMORY_GROWTH=1 -s MODULARIZE=1 -s EXPORT_ES6=1 \
+              -s EXPORT_NAME=LoadVosk -s ENVIRONMENT=worker -s "EXPORTED_RUNTIME_METHODS=[\"FS\"]" \
+              -s "EXPORTED_FUNCTIONS=[\"_malloc\",\"_free\"]" -Wl,-Map,strict-out/vosk-link.map -o strict-out/vosk-loader.mjs
+            test "$(od -An -tx1 -N4 strict-out/vosk-loader.wasm | tr -d " \n")" = 0061736d
+            for f in strict-out/vosk-loader.{mjs,wasm} strict-out/vosk-link.map; do test -s "$f"; done
+            if grep -Eiq "libarchive|ArchiveHelper|archive_(read|write)_|downloadAndExtract|IDBFS" strict-out/vosk-loader.mjs strict-out/vosk-link.map; then
+              echo "Legacy parser or persistent loader marker in strict link"; exit 5
+            fi
+            wc -c strict-out/vosk-loader.{mjs,wasm} strict-out/vosk-link.map
+            sha256sum strict-out/vosk-loader.{mjs,wasm} strict-out/vosk-link.map
+            echo "::endgroup::"
+            date -u
+            printf "\nStrict link only. No browser, model/audio, uploads, deployment, or production.\n"
           '
