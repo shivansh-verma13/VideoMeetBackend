@@ -164,17 +164,24 @@ jobs:
               em++ -std=c++17 -O2 -Wno-unused-function -DHAVE_CLAPACK -DKALDI_DOUBLEPRECISION=0 -I"$k/tools/CLAPACK" -I"$k/src" -I"$p/include" -c "$s" -o "strict-out/$name.o"
               objs+=("strict-out/$name.o")
             done
-            em++ --bind -O2 "${objs[@]}" "${libs[@]}" \
+            # Emscripten 2.0.29 filters -Map and --Map by the unsupported -M prefix.
+            # Record the actual wasm-ld argv printed by the compiler instead of a link map.
+            em++ -v --bind -O2 "${objs[@]}" "${libs[@]}" \
               -s ERROR_ON_UNDEFINED_SYMBOLS=1 -s ALLOW_MEMORY_GROWTH=1 -s MODULARIZE=1 -s EXPORT_ES6=1 \
               -s EXPORT_NAME=LoadVosk -s ENVIRONMENT=worker -s "EXPORTED_RUNTIME_METHODS=[\"FS\"]" \
-              -s "EXPORTED_FUNCTIONS=[\"_malloc\",\"_free\"]" -Wl,-Map,strict-out/vosk-link.map -o strict-out/vosk-loader.mjs
+              -s "EXPORTED_FUNCTIONS=[\"_malloc\",\"_free\"]" -o strict-out/vosk-loader.mjs \
+              > /tmp/vosk-link.log 2>&1 || { tail -n 70 /tmp/vosk-link.log; exit 1; }
+            grep -F "\"/emsdk/upstream/bin/wasm-ld\" " /tmp/vosk-link.log > strict-out/vosk-link.trace
+            test "$(wc -l < strict-out/vosk-link.trace)" -eq 1
+            grep -F "strict-out/vosk-loader.wasm " strict-out/vosk-link.trace > /dev/null
             test "$(od -An -tx1 -N4 strict-out/vosk-loader.wasm | tr -d " \n")" = 0061736d
-            for f in strict-out/vosk-loader.{mjs,wasm} strict-out/vosk-link.map; do test -s "$f"; done
-            if grep -Eiq "libarchive|ArchiveHelper|archive_(read|write)_|downloadAndExtract|IDBFS" strict-out/vosk-loader.mjs strict-out/vosk-link.map; then
-              echo "Legacy parser or persistent loader marker in strict link"; exit 5
+            for f in strict-out/vosk-loader.{mjs,wasm} strict-out/vosk-link.trace; do test -s "$f"; done
+            if grep -Eiq "libarchive|ArchiveHelper|archive_(read|write)_|downloadAndExtract|IDBFS|vosk-link\.map" strict-out/vosk-loader.mjs strict-out/vosk-link.trace; then
+              echo "Legacy parser/persistent loader or bad map operand in strict link"; exit 5
             fi
-            wc -c strict-out/vosk-loader.{mjs,wasm} strict-out/vosk-link.map
-            sha256sum strict-out/vosk-loader.{mjs,wasm} strict-out/vosk-link.map
+            node -e "const f=require(\"fs\");const m=new WebAssembly.Module(f.readFileSync(\"strict-out/vosk-loader.wasm\"));const imports=WebAssembly.Module.imports(m);if(imports.some(x=>/libarchive|ArchiveHelper|archive_(read|write)_|downloadAndExtract|IDBFS/i.test(x.module+\".\"+x.name)))process.exit(5);console.log(JSON.stringify({wasmImportCount:imports.length,wasmExportCount:WebAssembly.Module.exports(m).length,legacyMarkersAbsent:true}));"
+            wc -c strict-out/vosk-loader.{mjs,wasm} strict-out/vosk-link.trace
+            sha256sum strict-out/vosk-loader.{mjs,wasm} strict-out/vosk-link.trace
             echo "::endgroup::"
             date -u
             printf "\nStrict link only. No browser, model/audio, uploads, deployment, or production.\n"
