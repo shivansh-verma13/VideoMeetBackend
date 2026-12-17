@@ -1,4 +1,4 @@
-name: Caption OpenFST static interface preflight
+name: Caption Kaldi base preflight
 on:
   push:
     branches: [review/video-caption-toolchain-preflight-20261217]
@@ -37,38 +37,55 @@ jobs:
           git apply --check ../patch-only/tools/openfst.patch
           git apply ../patch-only/tools/openfst.patch
           test "$(git hash-object configure.ac)" = 94ff4824c1544c3ab2d767750f0489bc4c324a57
-      - name: Verify OpenFST core, ngram, and installed headers link offline
+      - name: Verify and stage pinned Kaldi and CLAPACK sources
         shell: bash
         run: |
           set -euo pipefail
-          d="$RUNNER_TEMP/caption-openfst-source/openfst-30e2df4484a1b263a6303f3c83146db063ebaa20"
-          cat > "$d/interface-probe.cc" <<'CPP'
-          #include <fst/fstlib.h>
-          #include <fst/extensions/ngram/ngram-fst.h>
-          #include <fst/extensions/ngram/bitmap-index.h>
-          int main(int argc, char **) {
-            fst::FstHeader header;
-            fst::BitmapIndex index;
-            return static_cast<int>(header.DebugString().size() + index.Rank1(argc - 1));
-          }
-          CPP
+          cd "$RUNNER_TEMP/caption-openfst-source"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 75 --max-filesize 100000000 'https://codeload.github.com/alphacep/kaldi/tar.gz/6417ac1dece94783e80dfbac0148604685d27579' -o kaldi.tar.gz
+          printf '%s\n' '4e5c08c9c61bbc995e0620321feb0973bb0321442f1bd8f08b47497f55efadda  kaldi.tar.gz' | sha256sum --check
+          tar --no-same-owner --no-same-permissions -xzf kaldi.tar.gz
+          (
+            cd kaldi-6417ac1dece94783e80dfbac0148604685d27579
+            test "$(git hash-object src/base/Makefile)" = 49af4f87ff4db11435f7b13ee6cb7c9c184be6f7
+            test "$(git hash-object src/configure)" = c74d67af8b2d76a574ebf414eb5390280ef3ba33
+            test "$(git hash-object tools/CLAPACK/clapack.h)" = 4b28d3c1403ce35849a1475f9dc4a587b68649f9
+            git apply --check ../kaldi.patch
+            git apply ../kaldi.patch
+          )
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 60 --max-filesize 15000000 'https://gitlab.inria.fr/multispeech/kaldi.web/clapack-wasm/-/archive/a24a1c96415b1f39053be724012512d02bef904d/clapack-wasm-a24a1c96415b1f39053be724012512d02bef904d.tar.gz' -o clapack.tar.gz
+          printf '%s\n' 'fb723787ac81466363737b5323ac08f33e376f845ecbca6232d957d6487dae0b  clapack.tar.gz' | sha256sum --check
+          tar --no-same-owner --no-same-permissions -xzf clapack.tar.gz
+          rm -f openfst.tar.gz kaldi.tar.gz clapack.tar.gz patch.json
+      - name: Configure Kaldi and compile only its base target offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/caption-openfst-source"
           docker pull --platform linux/amd64 "$IMAGE"
           docker run --rm --platform linux/amd64 --network none --cap-drop ALL --security-opt=no-new-privileges --read-only --user "$(id -u):$(id -g)" --pids-limit 256 --memory 3g --tmpfs /tmp:rw,nosuid,nodev,size=256m -e HOME=/tmp -e LANG=C -e TZ=UTC -e SOURCE_DATE_EPOCH=1609459200 -v "$d:/work:rw" -w /work --entrypoint /bin/sh "$IMAGE" -ec '
-            test -w /work && test -w /work/src/lib
             emcc --version
-            autoreconf -i > /tmp/autoreconf.log 2>&1 || { tail -n 60 /tmp/autoreconf.log; exit 1; }
-            emconfigure ./configure --prefix=/work/output --enable-static --disable-shared --enable-far --enable-ngram-fsts --enable-lookahead-fsts --with-pic CXX=em++ CXXFLAGS="-g0 -O2" > /tmp/configure.log 2>&1 || { tail -n 60 /tmp/configure.log; exit 1; }
+            cd openfst-30e2df4484a1b263a6303f3c83146db063ebaa20
+            autoreconf -i > /tmp/autoreconf.log 2>&1 || { tail -n 55 /tmp/autoreconf.log; exit 1; }
+            emconfigure ./configure --prefix=/work/openfst-prefix --enable-static --disable-shared --with-pic CXX=em++ CXXFLAGS="-g0 -O2" > /tmp/fst-configure.log 2>&1 || { tail -n 55 /tmp/fst-configure.log; exit 1; }
             (
               emmake make -j2 -C src/lib libfst.la install-libLTLIBRARIES &&
-              emmake make -j2 -C src/extensions/ngram libfstngram.la install-libLTLIBRARIES &&
               emmake make -C src/include install-nobase_includeHEADERS
-            ) > /tmp/build.log 2>&1 || { tail -n 85 /tmp/build.log; exit 1; }
-            for h in fstlib.h config.h extensions/ngram/ngram-fst.h extensions/ngram/bitmap-index.h extensions/ngram/nthbit.h; do test -s "output/include/fst/$h"; done
-            test -s output/lib/libfst.a && test -s output/lib/libfstngram.a
-            emar t output/lib/libfst.a | grep -Fx fst.o
-            emar t output/lib/libfstngram.a | grep -Fx bitmap-index.o
-            em++ -std=c++17 -O0 -Ioutput/include interface-probe.cc output/lib/libfstngram.a output/lib/libfst.a -o /tmp/interface-probe.js > /tmp/link.log 2>&1 || { tail -n 70 /tmp/link.log; exit 1; }
-            test "$(od -An -tx1 -N4 /tmp/interface-probe.wasm | tr -d " \n")" = 0061736d
-            sha256sum output/lib/libfst.a output/lib/libfstngram.a /tmp/interface-probe.wasm
-            printf "Static OpenFST headers and link interface only. No full rebuild or deployment.\n"
+            ) > /tmp/fst-build.log 2>&1 || { tail -n 65 /tmp/fst-build.log; exit 1; }
+            test -s /work/openfst-prefix/include/fst/fst.h
+            test -s /work/openfst-prefix/lib/libfst.a
+            cd /work/kaldi-6417ac1dece94783e80dfbac0148604685d27579/src
+            test -w base
+            clapack=/work/clapack-wasm-a24a1c96415b1f39053be724012512d02bef904d/CLAPACK-3.2.1
+            test -d "$clapack"
+            CC=emcc CXX=em++ CXXFLAGS=-O3 LDFLAGS=-O3 emconfigure ./configure --use-cuda=no --static --static-fst=yes --fst-version=1.8.0 --clapack-root="$clapack" --fst-root=/work/openfst-prefix > /tmp/kaldi-configure.log 2>&1 || { tail -n 65 /tmp/kaldi-configure.log; exit 1; }
+            grep -F "Successfully configured for WebAssembly" /tmp/kaldi-configure.log
+            EMMAKEN_CFLAGS="-r -s ERROR_ON_UNDEFINED_SYMBOLS=0 -Wl,--allow-undefined" emmake make -j2 -C base CC=emcc CXX=em++ kaldi-base.bc > /tmp/kaldi-build.log 2>&1 || { tail -n 75 /tmp/kaldi-build.log; exit 1; }
+            for f in kaldi-math.o kaldi-error.o io-funcs.o kaldi-utils.o timer.o kaldi-base.bc; do
+              test -s "base/$f"
+              magic=$(od -An -tx1 -N4 "base/$f" | tr -d " \n")
+              case "$magic" in 0061736d|4243c0de) ;; *) printf "Unexpected member %s: %s\n" "$f" "$magic"; exit 1;; esac
+            done
+            sha256sum base/kaldi-base.bc
+            printf "Kaldi base target only. No numerical linking, worker build, publication, or deployment.\n"
           '
