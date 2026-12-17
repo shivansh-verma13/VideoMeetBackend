@@ -7,20 +7,39 @@ permissions: {}
 jobs:
   inspect:
     runs-on: ubuntu-24.04
-    timeout-minutes: 6
+    timeout-minutes: 12
     env:
       IMAGE: docker.io/dockcross/web-wasm@sha256:12e12d874649d17e231c76995556e60f7ecca44633f8689022a98d5e75d3ce4d
     steps:
-      - name: Inspect pinned isolated amd64 toolchain
+      - name: Verify and stage exact CLAPACK sources
         shell: bash
         run: |
           set -euo pipefail
+          d="$RUNNER_TEMP/caption-source"
+          mkdir -p "$d"
+          cd "$d"
+          curl --fail --silent --show-error --location --max-time 40 --max-filesize 15000000 'https://gitlab.inria.fr/multispeech/kaldi.web/clapack-wasm/-/archive/a24a1c96415b1f39053be724012512d02bef904d/clapack-wasm-a24a1c96415b1f39053be724012512d02bef904d.tar.gz' -o clapack.tar.gz
+          printf '%s\n' 'fb723787ac81466363737b5323ac08f33e376f845ecbca6232d957d6487dae0b  clapack.tar.gz' | sha256sum --check
+          curl --fail --silent --show-error --location --max-time 35 --max-filesize 15000000 'https://api.github.com/repos/ccoreilly/vosk-browser/git/blobs/aa011915282a5505b5da3ccf34c8f0f1f7f6f316' -o patch.json
+          python3 -c 'import json,base64,pathlib; pathlib.Path("clapack.patch").write_bytes(base64.b64decode(json.load(open("patch.json"))["content"]))'
+          test "$(git hash-object clapack.patch)" = aa011915282a5505b5da3ccf34c8f0f1f7f6f316
+          tar --no-same-owner --no-same-permissions -xzf clapack.tar.gz
+          cd clapack-wasm-a24a1c96415b1f39053be724012512d02bef904d
+          git apply --check ../clapack.patch
+          git apply ../clapack.patch
+      - name: Compile only pinned numerical libraries with networking disabled
+        shell: bash
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/caption-source/clapack-wasm-a24a1c96415b1f39053be724012512d02bef904d"
           docker pull --platform linux/amd64 "$IMAGE"
-          docker image inspect --format 'Platform={{.Os}}/{{.Architecture}} Image={{.Id}}' "$IMAGE"
-          docker run --rm --platform linux/amd64 --network none --cap-drop ALL --security-opt=no-new-privileges --read-only --pids-limit 128 --memory 1g --tmpfs /tmp:rw,nosuid,nodev,size=96m -e HOME=/tmp -e LANG=C -e TZ=UTC --entrypoint /bin/sh "$IMAGE" -ec '
-            command -v emcc
+          docker run --rm --platform linux/amd64 --network none --cap-drop ALL --security-opt=no-new-privileges --read-only --pids-limit 256 --memory 3g --tmpfs /tmp:rw,nosuid,nodev,size=256m -e HOME=/tmp -e LANG=C -e TZ=UTC -e SOURCE_DATE_EPOCH=1609459200 -v "$d:/work:rw" -w /work --entrypoint /bin/sh "$IMAGE" -ec '
             emcc --version
-            command -v make
-            command -v python3
-            printf "\nPreflight only: no source or product build, no deployment.\n"
+            make -j2 libf2c blas cblas clapack > /tmp/build.log 2>&1 || { tail -n 70 /tmp/build.log; exit 1; }
+            find . -name "*.a" -type f -print0 | sort -z | xargs -0 -r sha256sum
+            test -s libf2c/libf2c.a
+            test -s f2c_BLAS-3.8.0/blas.a
+            test -s CBLAS/lib/cblas.a
+            test -s CLAPACK-3.2.1/lapack.a
+            printf "\nDependency compile only: no product build, publication, or deployment.\n"
           '
