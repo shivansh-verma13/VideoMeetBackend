@@ -251,12 +251,9 @@ test("signed-in sockets establish scoped AI consent; redial does not carry it ov
   assert.ok(writes.some(x=>x.roomId===room.roomId&&!x.active));
 });
 
-// Opt in with the absolute path to Video-Meet's frontend/webrtc/src/screening
-// at f5eb04b94c27228b39efdae2ca2e9ad3c88456cb (fictional speech bridge).
-const bridgeDir = process.env.VIDEOMEET_TEST_SPEECH_BRIDGE_DIR;
-test("loopback speech is off by default and answers only for opted-in actual call sessions", { timeout: 15_000 }, async t => {
+function fictionalLedger() {
   const docs = new Map();
-  const ledger = createConsentLedger({
+  return createConsentLedger({
     async findOne({ _id }) { return structuredClone(docs.get(_id) ?? null); },
     async insertOne(doc) { docs.set(doc._id, structuredClone(doc)); },
     async replaceOne({ _id, version }, doc) {
@@ -265,6 +262,13 @@ test("loopback speech is off by default and answers only for opted-in actual cal
       return { modifiedCount: 1 };
     },
   });
+}
+
+// Opt in with the absolute path to Video-Meet's frontend/webrtc/src/screening
+// at 1001847a0f283e54affbec3262c312cde728a864 (fictional speech bridge).
+const bridgeDir = process.env.VIDEOMEET_TEST_SPEECH_BRIDGE_DIR;
+test("loopback speech is off by default and answers only for opted-in actual call sessions", { timeout: 15_000 }, async t => {
+  const ledger = fictionalLedger();
   const disabled = await testServer(t);
   assert.equal((await fetch(disabled.origin + "/meeting-ai/speech/segments", {method:"POST"})).status, 404);
   assert.equal((await fetch(disabled.origin + "/meeting-ai/speech/answer", {method:"POST"})).status, 404);
@@ -435,4 +439,88 @@ test("loopback speech is off by default and answers only for opted-in actual cal
   assert.equal((await post("segments",aCookie,payload)).status,404);
   assert.equal((await post("answer",aCookie,question)).status,404);
   assert.equal((await post("scope",aCookie,{})).status,404);
+});
+
+// Optional DOM test: dependency is intentionally not part of the public server.
+// Supply the absolute jsdom lib/api.js path and the pinned frontend directory.
+const domPath = process.env.VIDEOMEET_REVIEW_JSDOM;
+test("two signed-in rehearsal panels share consent through real HTTP", {
+  skip: !bridgeDir || !domPath, timeout: 15_000,
+}, async t => {
+  const { JSDOM } = await import(pathToFileURL(domPath).href);
+  const { mountLoopbackSpeechPanel } = await import(pathToFileURL(join(bridgeDir,
+    "loopbackSpeechPanel.mjs")).href);
+  const ledger = fictionalLedger();
+  const verified = createVerifiedCallConsent({ ledger, async findVerifiedScope(accountIds) {
+    return { tenantId:"panel-fixture", accountIds, fictional:true };
+  } });
+  let resolved;
+  const roomReady = new Promise(resolve => { resolved = resolve; });
+  const server = await testServer(t, { loopbackSpeechLedger:ledger, verifiedCallConsent:{
+    ...verified, async answered(...args) { const room = await verified.answered(...args); resolved(room); return room; },
+  } });
+  const [a,b,e] = await Promise.all(["panel-first","panel-second","panel-outsider"].map(server.signup));
+  const caller=server.client(a), callee=server.client(b);
+  await Promise.all([open(caller),open(callee)]);
+  await offered(caller,callee,"panel-fixture-call");
+  assert.ok((await roomReady).roomId);
+
+  function panel(cookie) {
+    const dom=new JSDOM("<main></main>",{url:server.origin});
+    const root=dom.window.document.querySelector("main");
+    const requests=[];
+    const view=mountLoopbackSpeechPanel(root,{
+      explicitlyFictional:true,browserOrigin:server.origin,
+      async fetcher(path, init) {
+        const response = await fetch(server.origin+path,{
+          ...init, headers:{...init.headers,Origin:server.origin,Cookie:cookie},
+        });
+        requests.push([path.split("/").pop(),response.status]);
+        return response;
+      },
+    });
+    t.after(()=>{view.close();dom.window.close();});
+    const [consent,refresh,add,ask]=root.querySelectorAll("button");
+    return {root,consent,refresh,add,ask,requests};
+  }
+  async function until(check) {
+    const deadline=Date.now()+2500;
+    while (!check() && Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,10));
+    assert.ok(check(),"review state did not settle");
+  }
+  async function click(view, button) {
+    if (!button) button=view.refresh;
+    assert.equal(button.disabled,false);
+    button.click();
+    await until(()=>!view.refresh.disabled);
+  }
+  const first=panel(a), second=panel(b), outsider=panel(e);
+  for (const view of [first,second,outsider]) {
+    assert.equal(view.add.disabled,true);
+    assert.equal(view.ask.disabled,true);
+    await click(view);
+  }
+  assert.equal(outsider.consent.disabled,true);
+  assert.deepEqual(outsider.requests,[["scope",404]]);
+  await click(first,first.consent);
+  assert.match(first.root.textContent,/Waiting for the other/);
+  assert.equal(first.add.disabled,true);
+  await click(second,second.consent);
+  await click(first);
+  await click(first,first.add);
+  await click(first,first.ask);
+  assert.match(first.root.querySelector("blockquote").textContent,/Thursday/);
+  assert.match(first.root.querySelector("figcaption").textContent,/Transcript revision \d+/);
+  await click(second,second.consent);
+  assert.match(second.root.textContent,/Consent withdrawn/);
+  await click(first);
+  assert.equal(first.root.querySelector("blockquote"),null);
+  assert.equal(first.ask.disabled,true);
+  assert.equal(first.add.disabled,true);
+  const ended=next(callee,"callended");
+  caller.emit("endcall",{callId:"panel-fixture-call"});
+  await ended;
+  await click(first);
+  assert.equal(first.consent.disabled,true);
+  assert.deepEqual(first.requests.at(-1),["scope",404]);
 });
