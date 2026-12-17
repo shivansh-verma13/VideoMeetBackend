@@ -20,8 +20,7 @@ jobs:
           cd "$d"
           curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 75 --max-filesize 8000000 'https://codeload.github.com/alphacep/openfst/tar.gz/30e2df4484a1b263a6303f3c83146db063ebaa20' -o openfst.tar.gz
           printf '%s\n' '3e57f157e1d793ef27043718713398d670dadde613a5080b31833dc94737ac6e  openfst.tar.gz' | sha256sum --check
-          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 30 --max-filesize 800000 'https://api.github.com/repos/ccoreilly/vosk-browser/git/blobs/7f400c821fdfbbbe359348238a75c36a3641734b' -o patch.json
-          python3 -c 'import json,base64,pathlib; pathlib.Path("kaldi.patch").write_bytes(base64.b64decode(json.load(open("patch.json"))["content"]))'
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 30 --max-filesize 800000 'https://raw.githubusercontent.com/ccoreilly/vosk-browser/4b8eb257503108d96819854d3984372903c2259e/builder/kaldi.patch' -o kaldi.patch
           test "$(git hash-object kaldi.patch)" = 7f400c821fdfbbbe359348238a75c36a3641734b
           mkdir patch-only
           (cd patch-only; git apply --include=tools/openfst.patch ../kaldi.patch)
@@ -56,7 +55,7 @@ jobs:
           curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 60 --max-filesize 15000000 'https://gitlab.inria.fr/multispeech/kaldi.web/clapack-wasm/-/archive/a24a1c96415b1f39053be724012512d02bef904d/clapack-wasm-a24a1c96415b1f39053be724012512d02bef904d.tar.gz' -o clapack.tar.gz
           printf '%s\n' 'fb723787ac81466363737b5323ac08f33e376f845ecbca6232d957d6487dae0b  clapack.tar.gz' | sha256sum --check
           tar --no-same-owner --no-same-permissions -xzf clapack.tar.gz
-          rm -f openfst.tar.gz kaldi.tar.gz clapack.tar.gz patch.json
+          rm -f openfst.tar.gz kaldi.tar.gz clapack.tar.gz
       - name: Configure Kaldi and compile only its base target offline
         shell: bash
         run: |
