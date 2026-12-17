@@ -65,7 +65,7 @@ jobs:
             git apply ../clapack.patch
           )
           rm -f openfst.tar.gz kaldi.tar.gz clapack.tar.gz
-      - name: Link only Kaldi matrix and base with the four wrapper numerical archives offline
+      - name: Link Kaldi matrix and base with the wrapper numerical archives and verified f2c offline
         shell: bash
         run: |
           set -euo pipefail
@@ -119,9 +119,18 @@ jobs:
             EMMAKEN_CFLAGS="-r -s ERROR_ON_UNDEFINED_SYMBOLS=0 -Wl,--allow-undefined" emmake make -j2 -C matrix CC=emcc CXX=em++ kaldi-matrix.bc > /tmp/matrix-build.log 2>&1 || { tail -n 75 /tmp/matrix-build.log; exit 1; }
             test -s matrix/kaldi-matrix.bc
             sha256sum base/kaldi-base.bc matrix/kaldi-matrix.bc
+            f2c="$n/libf2c/libf2c.a"
+            printf "%s  %s\n" 4ca0d3ed6b8fb627220ee4b263a858e76c7e59aedc81f9ddc1566d7ad7b0f2b9 "$f2c" | sha256sum --check
+            nm=/emsdk/upstream/bin/llvm-nm
+            test -x "$nm" || nm=$(command -v llvm-nm)
+            "$nm" --defined-only --extern-only "$f2c" > /tmp/f2c-defined.log
+            for sym in do_fio e_wsfe i_nint pow_ri s_cat s_cmp s_copy s_wsfe; do
+              grep -E "[[:space:]][Tt][[:space:]]+${sym}$" /tmp/f2c-defined.log
+            done
             em++ -std=c++17 -O1 -DHAVE_CLAPACK -DKALDI_DOUBLEPRECISION=0 -I. -I../tools/CLAPACK -I/work/openfst-prefix/include \
               /work/matrix-probe.cc base/kaldi-base.bc matrix/kaldi-matrix.bc \
               "$n/CLAPACK-3.2.1/lapack.a" "$n/CLAPACK-3.2.1/libcblaswr.a" "$n/CBLAS/lib/cblas.a" "$n/f2c_BLAS-3.8.0/blas.a" \
+              "$f2c" \
               -s ERROR_ON_UNDEFINED_SYMBOLS=1 -s ENVIRONMENT=node -o /tmp/matrix-probe.js > /tmp/matrix-link.log 2>&1 || { tail -n 75 /tmp/matrix-link.log; exit 1; }
             test "$(od -An -tx1 -N4 /tmp/matrix-probe.wasm | tr -d " \n")" = 0061736d
             node /tmp/matrix-probe.js
