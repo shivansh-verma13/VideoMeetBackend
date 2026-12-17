@@ -46,3 +46,43 @@ Do not try to consume 100 GB to test the cap; verify vendor behavior independent
 or use a sanctioned small-cap test project if offered. Verify scope, refresh and
 revocation; validate no-charge status before letting outside users call. Keep real
 public calling off until these pass. Signup and the sample guide remain separate.
+
+## Separate provider-capped review mode (off by default)
+
+The existing fifteen-minute dashboard observation mode is unchanged. A new,
+explicit `VIDEOMEET_PUBLIC_RELAY_BATON_MODE=provider-capped` mode removes that
+operating-window requirement by relying on the verified provider-side data
+cap, not by assuming a remaining byte balance. Do not set a snapshot together
+with this mode. It does not change the existing launcher default, consent,
+short credential TTL, dedicated project scope, public-only durable two-seat
+ledger, direct WSS proof, shared call deadline or account startup fallback.
+It never offers direct/STUN-only media when the relay fails.
+
+Only use public pilot mode after confirming the intended dedicated project
+and terms permit public portfolio calls, its account is on the no-card FREE
+plan with verified hard cutoff and no paid fallback or automatic upgrade,
+and the relay cutoff behavior is accepted. Public-use permission and this
+account's current billing settings are not established by vendor marketing.
+The caller cannot retrieve any active monthly usage estimate from this mode.
+
+Set `VIDEOMEET_PUBLIC_RELAY_BATON_NO_CHARGE_HARD_CAP_VERIFIED=true` only after
+that independent check. Set `VIDEOMEET_PUBLIC_RELAY_BATON_VERIFIED_UNTIL` to the
+verified operating review deadline (exact UTC ISO time, at most 31 days),
+and the previous isolated/no-card/public-use and active-stop requirements
+still apply. The local adapter stops minting before leaving the verified
+window and clips new credentials to the deadline. Changing the plan or
+adding billing immediately invalidates the operator's approval; switch off
+calling before changing either. No full-quota test is needed or permitted.
+Retain existing account-only startup to roll back.
+
+Baton's published limits say $0/no card, 100 GB per Free organization and
+that the relay pauses at the limit, resetting monthly. No machine-readable
+usage API is documented. Therefore this mode offers access without opening a
+manually supervised 15-minute window, but only while the account is verified,
+the relay is healthy and has capacity, and the provider has not paused it. It
+is not a 24/7 SLA or a guaranteed free data allowance under a different plan.
+https://www.getbaton.io/docs/limits
+
+Verification: Run the normal signer, account startup, and signed ingress
+tests; then additionally run `VIDEOMEET_TEST_PROVIDER_CAPPED=1 node --test
+netlify-call-tickets.test.js` from this package (fictional local-only).

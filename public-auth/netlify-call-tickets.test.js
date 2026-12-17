@@ -72,6 +72,14 @@ test("signed Netlify-only consent; cookie-free direct websocket; two-way fiction
     VIDEOMEET_PUBLIC_RELAY_BATON_APPROVED_PUBLIC_NOCARD:"true",VIDEOMEET_PUBLIC_RELAY_ACTIVE_CUTOFF_VERIFIED:"true",
     VIDEOMEET_PUBLIC_RELAY_BATON_SNAPSHOT:JSON.stringify({project,plan:"FREE",limitBytes:100_000_000_000,usedBytes:1000,observedAt:clock}),
   };
+  if (process.env.VIDEOMEET_TEST_PROVIDER_CAPPED==="1") {
+    delete env.VIDEOMEET_PUBLIC_RELAY_BATON_SNAPSHOT;
+    Object.assign(env,{
+      VIDEOMEET_PUBLIC_RELAY_BATON_MODE:"provider-capped",
+      VIDEOMEET_PUBLIC_RELAY_BATON_NO_CHARGE_HARD_CAP_VERIFIED:"true",
+      VIDEOMEET_PUBLIC_RELAY_BATON_VERIFIED_UNTIL:new Date(clock+12*60_000).toISOString(),
+    });
+  }
   assert.equal(await configureNetlifyBatonPilot({env:{},config:cfg,authStore}),null);
   await assert.rejects(configureNetlifyBatonPilot({env,config:{auth:cfg.auth},authStore}),/canonical/);
   const netlifyCallPilot=await configureNetlifyBatonPilot({env,config:cfg,authStore,now:()=>clock});
