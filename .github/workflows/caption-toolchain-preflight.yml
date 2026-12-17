@@ -57,7 +57,7 @@ jobs:
           curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 60 --max-filesize 15000000 'https://gitlab.inria.fr/multispeech/kaldi.web/clapack-wasm/-/archive/a24a1c96415b1f39053be724012512d02bef904d/clapack-wasm-a24a1c96415b1f39053be724012512d02bef904d.tar.gz' -o clapack.tar.gz
           printf '%s\n' 'fb723787ac81466363737b5323ac08f33e376f845ecbca6232d957d6487dae0b  clapack.tar.gz' | sha256sum --check
           tar --no-same-owner --no-same-permissions -xzf clapack.tar.gz
-          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 30 --max-filesize 800000 'https://raw.githubusercontent.com/ccoreilly/vosk-browser/4b8eb257503108d96819854d3984372903c2259e/builder/clapack-wasm.patch' -o clapack.patch
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 30 --max-filesize 2500000 'https://raw.githubusercontent.com/ccoreilly/vosk-browser/4b8eb257503108d96819854d3984372903c2259e/builder/clapack-wasm.patch' -o clapack.patch
           test "$(git hash-object clapack.patch)" = aa011915282a5505b5da3ccf34c8f0f1f7f6f316
           (
             cd clapack-wasm-a24a1c96415b1f39053be724012512d02bef904d
