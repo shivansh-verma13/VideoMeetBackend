@@ -9,6 +9,8 @@ import { CALL_BROWSER_ORIGIN, createNetlifyCallTickets, isDirectNetlifyWebSocket
 import { registerCallSignaling } from "./signaling.js";
 import { createMeetingAIRouter } from "./meeting-ai/router.js";
 import { createStagingSpeechHandlers } from "./meeting-ai/staging-speech-handlers.mjs";
+import {isPrivateLiveSpeech} from "./meeting-ai/private-live-speech.mjs";
+import {createLiveSpeechRouter} from "./meeting-ai/live-speech-router.mjs";
 import { PRIVATE_AI_ORIGIN, isHostedAiPermit } from "./meeting-ai/private-staging-policy.js";
 
 export function readVideoMeetConfig(env = process.env) {
@@ -31,7 +33,7 @@ export function readVideoMeetConfig(env = process.env) {
 }
 
 export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy = null } = {}, {
-  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal, netlifyCallPilot, meetingAIFixture, meetingAIRank, verifiedCallConsent, meetingAIVector, fictionalNotesExporter, meetingAIHostedPermit, loopbackSpeechLedger, loopbackSpeechHybrid,
+  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal, netlifyCallPilot, meetingAIFixture, meetingAIRank, verifiedCallConsent, meetingAIVector, fictionalNotesExporter, meetingAIHostedPermit, loopbackSpeechLedger, loopbackSpeechHybrid, privateLiveSpeech,
 } = {}) {
   const pilot = meetingAIFixture && structuredClone(meetingAIFixture);
   const hostedAI = isHostedAiPermit(meetingAIHostedPermit);
@@ -40,6 +42,10 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
       relayBudget || betaCanSignal || verifiedCallConsent || fictionalNotesExporter)) {
     throw new Error("Meeting AI hosted review is isolated to the dedicated private staging service.");
   }
+  if(privateLiveSpeech !== undefined && (
+    !hostedAI || !isPrivateLiveSpeech(privateLiveSpeech) || !privateLiveSpeech.open() ||
+    meetingAIHostedPermit.evidenceMode !== "lexical-fixture" || meetingAIVector || loopbackSpeechLedger
+  )) throw new Error("Live speech is restricted to the isolated private HTTPS review launcher.");
   if (netlifyCallPilot && (pilot || verifiedCallConsent)) throw new Error("Public calling cannot enable fictional Meeting AI.");
   if(meetingAIVector && !pilot) throw new Error("Vector test adapter requires fictional local meetings.");
   if (!hostedAI && (pilot || verifiedCallConsent) && (!auth?.dbPath || auth.secure || !["127.0.0.1","[::1]","localhost"].includes(new URL(auth.origin).hostname))) {
@@ -77,6 +83,7 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   const io = new Server(server, { serveClient: false, ...(netlifyCallPilot ? {connectTimeout:5000} : {}), maxHttpBufferSize: 64 * 1024 });
   const directBindings = new WeakMap();
   const activeNetlifySockets = new Map();
+  const activePrivateSpeechSockets = new Map();
   const appHost = auth ? new URL(auth.origin).host : null;
   const sameOrigin = (req, strict = false) => {
     if (!auth || req.headers.host !== appHost) return false;
@@ -104,7 +111,7 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   const inviteCalls = Boolean(auth && relayBudget && betaCanSignal);
   const localDirectCalls = Boolean(auth && !auth.secure && !relayBudget && !betaCanSignal);
   const canSignal = async (user) => {
-    try { return !!user && (localDirectCalls || (inviteCalls && (await betaCanSignal(user.id)) === true)); }
+    try { return !!user && (localDirectCalls || privateLiveSpeech?.admit(user) || (inviteCalls && (await betaCanSignal(user.id)) === true)); }
     catch { return false; }
   };
   const publicPilot = auth?.secure && auth.mongoMode === "public" && netlifyProxy?.origin === CALL_BROWSER_ORIGIN
@@ -132,8 +139,8 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     ...(!proxied && inviteCalls ? { relayMode: "invite-beta" } : live ? {
       relayMode:"public-pilot", signalingOrigin:auth.origin, signalingTransport:"websocket-ticket",
     } : {}),
-    callMode: live ? "public-pilot" : !proxied && inviteCalls ? "invite-beta" : !proxied && localDirectCalls ? "local-test" : "off",
-    ...(!proxied && pilot ? { meetingAI: { enabled: true, mode: "fictional", ...(hostedAI ? { deployment: "private-staging", ...(meetingAIHostedPermit.evidenceMode === "lexical-fixture" ? { evidenceMode: "lexical-fixture" } : {}) } : {}) } } : {}),
+    callMode: live ? "public-pilot" : !proxied && inviteCalls ? "invite-beta" : !proxied && localDirectCalls ? "local-test" : !proxied && privateLiveSpeech?.open() ? "private-ai-review" : "off",
+    ...(!proxied && pilot ? { meetingAI: { enabled: true, mode: "fictional", ...(privateLiveSpeech?.open() ? {liveSpeech:"consented-local-v1"} : {}), ...(hostedAI ? { deployment: "private-staging", ...(meetingAIHostedPermit.evidenceMode === "lexical-fixture" ? { evidenceMode: "lexical-fixture" } : {}) } : {}) } } : {}),
     ...(auth?.secure && auth.mongoMode !== "staging" ? {
       signupEnabled: auth.publicSignup === true && Boolean(auth.dbPath || auth.mongoUri || authStore),
       accountDeletionEnabled: auth.mongoMode === "public" && typeof authStore?.deleteAccount === "function",
@@ -186,6 +193,10 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   }
   const meetingAI = createMeetingAIRouter({ fixture: pilot, dbPath: pilot ? auth.dbPath + ".meeting-ai" : null, rank: meetingAIRank, vectorAdapter: meetingAIVector, fictionalNotesExporter, hostedPermit: hostedAI ? meetingAIHostedPermit : null, sessionUser, sameOrigin });
   app.use("/auth/meeting-ai", meetingAI);
+  if(privateLiveSpeech) app.use("/meeting-ai/live-speech",createLiveSpeechRouter({
+    enabled:true,sameOrigin,sessionUser,admit:privateLiveSpeech.admit,
+    consentControl:privateLiveSpeech.verified.liveSpeechControl,contract:privateLiveSpeech.contract,
+  }));
   if (loopbackSpeechLedger !== undefined) {
     const isLocalOrigin = (req, strict) =>
       req.socket.remoteAddress === "127.0.0.1" && sameOrigin(req, strict);
@@ -294,6 +305,12 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     return next();
   });
   io.on("connection", socket => {
+    if(privateLiveSpeech){
+      const id=socket.data.userId;
+      if(!privateLiveSpeech.open()||activePrivateSpeechSockets.get(id)?.connected) {socket.disconnect(true);return;}
+      activePrivateSpeechSockets.set(id,socket);
+      socket.once("disconnect",()=>{if(activePrivateSpeechSockets.get(id)===socket)activePrivateSpeechSockets.delete(id);});
+    }
     if (directBindings.has(socket)) {
       const id=socket.data.userId;
       if (activeNetlifySockets.get(id)?.connected) { socket.disconnect(true); return; }
@@ -306,8 +323,9 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     });
   });
   registerCallSignaling(io, {
-    isEligible, now, verifiedCallConsent,
+    isEligible, now, verifiedCallConsent:privateLiveSpeech?.verified??verifiedCallConsent,
     getSharedDeadline(caller, callee) {
+      if(privateLiveSpeech)return privateLiveSpeech.expiresAt;
       const from = directBindings.get(caller);
       const to = directBindings.get(callee);
       if (!from && !to) return undefined; // Existing private/local protocol has no deadline.

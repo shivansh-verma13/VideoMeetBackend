@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {randomBytes,scryptSync} from "node:crypto";
 import { once } from "node:events";
 import {request} from "node:http";
+import {io as connect} from "socket.io-client";
 import {createServer as secureServer,request as secureRequest} from "node:https";
 import {execFileSync} from "node:child_process";
 import {mkdtempSync,readFileSync,rmSync} from "node:fs";
@@ -75,7 +76,14 @@ async function fixture(t,env,atlasAdapter,{tls=false}={}){
   assert.match(setCookie,/; Secure/);assert.match(setCookie,/; HttpOnly/);assert.match(setCookie,/; SameSite=Strict/);
   return setCookie.split(";")[0];
  };
- return {call,login};
+ const socket=(cookie,origin=PRIVATE_AI_ORIGIN)=>{
+  const client=connect("http://127.0.0.1:"+runtime.server.address().port,{
+   transports:["websocket"],upgrade:false,forceNew:true,reconnection:false,autoConnect:false,timeout:1500,
+   extraHeaders:{Host:new URL(PRIVATE_AI_ORIGIN).host,Origin:origin,...(cookie&&{Cookie:cookie})},
+  });
+  t.after(()=>client.disconnect());return client;
+ };
+ return {call,login,socket};
 }
 
 test("without a read-only Atlas credential the staging UI remains private and routes fail closed",async t=>{
@@ -170,4 +178,53 @@ test("private lexical fixture through HTTPS is explicitly selected, labeled, and
  assert.equal((await ai("consent",guest,{decision:false})).status,200);
  const withdrawn=await ai("answer",host,{query});
  assert.ok(withdrawn.status===409 || withdrawn.body.result.status==="no_answer");
+});
+
+test("private launcher mounts transcription only for its two signed-in staged call participants", {timeout:6000}, async t=>{
+ const env={...stage(),VIDEOMEET_AI_PRIVATE_EVIDENCE_MODE:"lexical-fixture",
+  VIDEOMEET_AI_PRIVATE_LIVE_REVIEW_UNTIL:new Date(Date.now()+60_000).toISOString()};
+ for(const when of [new Date(Date.now()-1000).toISOString(),new Date(Date.now()+3600_000).toISOString(),"tomorrow"]){
+  assert.throws(()=>verifyPrivateAiReviewEnv({...env,VIDEOMEET_AI_PRIVATE_LIVE_REVIEW_UNTIL:when}));
+ }
+ assert.throws(()=>verifyPrivateAiReviewEnv({...env,VIDEOMEET_AI_PRIVATE_EVIDENCE_MODE:"atlas-fixture"}));
+ const {call,login,socket}=await fixture(t,env,undefined,{tls:true});
+ const config=(await call("/videomeet/config")).body;
+ assert.equal(config.callMode,"private-ai-review");
+ assert.equal(config.meetingAI.liveSpeech,"consented-local-v1");
+ assert.equal(config.signupEnabled,false);
+ const noRole=(action,data,cookie,origin)=>call("/meeting-ai/live-speech/"+action,{data,cookie,origin});
+ assert.equal((await noRole("scope",{})).status,401);
+ const [host,guest]=await Promise.all([login("fictional-ai-host"),login("fictional-ai-guest")]);
+ assert.equal((await noRole("scope",{},host,"https://unrelated.test")).status,403);
+ assert.equal((await noRole("scope",{},host)).status,404);
+ const denied=socket(null);const error=once(denied,"connect_error");denied.connect();await error;
+ const caller=socket(host),callee=socket(guest);
+ const [callerReady,calleeReady]=[caller,callee].map(async c=>{const ready=Promise.race([once(c,"me"),once(c,"connect_error").then(([err])=>{throw err;})]);c.connect();return ready;});
+ const [,[guestId]]=await Promise.all([callerReady,calleeReady]);
+ const incoming=once(callee,"calluser");
+ const callId="fixture-private-live";
+ caller.emit("calluser",{callId,userToCall:guestId,signalData:{kind:"fictional-offer"}});
+ await incoming;
+ const accepted=once(caller,"callaccepted");
+ callee.emit("answercall",{callId,signal:{kind:"fictional-answer"}});
+ assert.equal((await accepted)[0].expiresAt,Date.parse(env.VIDEOMEET_AI_PRIVATE_LIVE_REVIEW_UNTIL));
+ let scope;
+ for(let i=0;i<10;i++){
+  const r=await noRole("scope",{},host);
+  if(r.status===200){scope=r.body;break;}
+  await new Promise(r=>setTimeout(r,5));
+ }
+ assert.ok(scope,"verified scope did not appear");
+ const {roomId,epoch}=scope, refs={roomId,epoch};
+ const line={...refs,streamId:"fixture",ordinal:0,text:"A fictional rehearsal minute."};
+ assert.equal((await noRole("segments",line,host)).status,404);
+ assert.equal((await noRole("consent",{...refs,granted:true},host)).body.consented,false);
+ assert.equal((await noRole("lease",refs,host)).status,404);
+ assert.equal((await noRole("consent",{...refs,granted:true},guest)).body.consented,true);
+ assert.equal((await noRole("lease",refs,host)).body.allParticipants,true);
+ assert.equal((await noRole("segments",line,host)).body.accepted,true);
+ assert.equal((await noRole("consent",{...refs,granted:false},guest)).body.consented,false);
+ assert.equal((await noRole("segments",{...line,ordinal:1},host)).status,404);
+ const ended=once(callee,"callended");caller.emit("endcall",{callId});await ended;
+ assert.equal((await noRole("scope",{},host)).status,404);
 });
