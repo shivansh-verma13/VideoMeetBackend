@@ -1,4 +1,4 @@
-name: Caption archive-free strict full link review
+name: Caption sandboxed host admission review
 on:
   push:
     branches: [review/video-caption-toolchain-preflight-20261217]
@@ -7,220 +7,117 @@ permissions: {}
 jobs:
   inspect:
     runs-on: ubuntu-24.04
-    timeout-minutes: 24
-    env:
-      IMAGE: docker.io/dockcross/web-wasm@sha256:12e12d874649d17e231c76995556e60f7ecca44633f8689022a98d5e75d3ce4d
+    timeout-minutes: 8
     steps:
-      - name: Verify and stage pinned OpenFST source and upstream patch
+      - name: Verify pinned public browser and run inert loopback Worker
         shell: bash
         run: |
           set -euo pipefail
-          d="$RUNNER_TEMP/caption-openfst-source"
-          mkdir -p "$d"
+          d="$(mktemp -d "$RUNNER_TEMP/caption-host.XXXXXX")"
+          trap 'rm -rf "$d"' EXIT
           cd "$d"
-          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 75 --max-filesize 8000000 'https://codeload.github.com/alphacep/openfst/tar.gz/30e2df4484a1b263a6303f3c83146db063ebaa20' -o openfst.tar.gz
-          printf '%s\n' '3e57f157e1d793ef27043718713398d670dadde613a5080b31833dc94737ac6e  openfst.tar.gz' | sha256sum --check
-          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 30 --max-filesize 800000 'https://raw.githubusercontent.com/ccoreilly/vosk-browser/4b8eb257503108d96819854d3984372903c2259e/builder/kaldi.patch' -o kaldi.patch
-          test "$(git hash-object kaldi.patch)" = 7f400c821fdfbbbe359348238a75c36a3641734b
-          mkdir patch-only
-          (cd patch-only; git apply --include=tools/openfst.patch ../kaldi.patch)
-          test "$(git hash-object patch-only/tools/openfst.patch)" = 80d607fdd02f00274f4d7026619273d34aa973cc
-          tar --no-same-owner --no-same-permissions -xzf openfst.tar.gz
-          cd openfst-30e2df4484a1b263a6303f3c83146db063ebaa20
-          test "$(git hash-object configure.ac)" = 9ab882429211cccdc4763fa3e7c60f20a2dd1173
-          test "$(git hash-object COPYING)" = d88414a46bf43c550cc8291827b40455c384c41e
-          test "$(git hash-object src/lib/Makefile.am)" = ca8b662af452629a828e596341a8c36cfec12301
-          test "$(git hash-object src/include/Makefile.am)" = e1ee85d881a982a50161e1511d506ce6a1502601
-          test "$(git hash-object src/extensions/ngram/Makefile.am)" = a9e475a21b9a7771869b85b86de2f0e23d674379
-          test "$(git hash-object src/include/fst/extensions/ngram/ngram-fst.h)" = 6eab44ed5871ff98d220cbc8e1667a5f612b1021
-          git apply --check ../patch-only/tools/openfst.patch
-          git apply ../patch-only/tools/openfst.patch
-          test "$(git hash-object configure.ac)" = 94ff4824c1544c3ab2d767750f0489bc4c324a57
-      - name: Stage exact Kaldi, Vosk API, and wrapper binding source
-        shell: bash
-        run: |
+          cat > verify-debian-chromium.sh <<'CAPTION_PUBLIC_SOURCE_0'
+          #!/usr/bin/env bash
+          # Test only; never install/update system packages or sandbox flags.
           set -euo pipefail
-          cd "$RUNNER_TEMP/caption-openfst-source"
-          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 75 --max-filesize 100000000 'https://codeload.github.com/alphacep/kaldi/tar.gz/6417ac1dece94783e80dfbac0148604685d27579' -o kaldi.tar.gz
-          printf '%s\n' '4e5c08c9c61bbc995e0620321feb0973bb0321442f1bd8f08b47497f55efadda  kaldi.tar.gz' | sha256sum --check
-          tar --no-same-owner --no-same-permissions -xzf kaldi.tar.gz
-          rm kaldi.tar.gz
-          cd kaldi-6417ac1dece94783e80dfbac0148604685d27579
-          test "$(git hash-object tools/CLAPACK/clapack.h)" = 4b28d3c1403ce35849a1475f9dc4a587b68649f9
-          git apply --check ../kaldi.patch
-          git apply ../kaldi.patch
-          test "$(git hash-object src/rnnlm/Makefile)" = d4b3f3ce0a894eff0b3c320d54483129f4c1db0e
-          cat > /tmp/port-kaldi-browser-io.py <<'PY'
-          #!/usr/bin/env python3
-          """Reject shell piped rspecifiers/wxfilenames in Emscripten only."""
-          import hashlib, pathlib, re, sys
-
-          raw=pathlib.Path(sys.argv[1]).read_bytes()
-          blob=hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
-          if blob!="96cd8fa1041e7d019bc67e35f247c3a54f9aaa16": raise ValueError("Unexpected pinned Kaldi I/O blob")
-          source=raw.decode()
-
-          def once(old, new):
-              global source
-              if source.count(old)!=1: raise ValueError("Unexpected pinned I/O source shape")
-              source=source.replace(old,new,1)
-
-          def guard_class(name):
-              start=source.index("class "+name+":")
-              end=source.index("\n};",start)+3
-              block=source[start:end]
-              once(block,"#ifndef __EMSCRIPTEN__\n"+block+"\n#endif  // __EMSCRIPTEN__")
-
-          once('#include "util/kaldi-pipebuf.h"','#ifndef __EMSCRIPTEN__\n#include "util/kaldi-pipebuf.h"\n#endif')
-          once("#if defined(_MSC_VER) \nstatic FILE *popen", "#if defined(_MSC_VER) && !defined(__EMSCRIPTEN__)\nstatic FILE *popen")
-          once("#ifndef _MSC_VER  // on VS, we don't need this type.",
-               "#if !defined(_MSC_VER) && !defined(__EMSCRIPTEN__)")
-          for name, kind, direction in [("PipeOutputImpl","kPipeOutput","output"),("PipeInputImpl","kPipeInput","input")]:
-              guard_class(name)
-              old="  } else if (type == "+kind+") {\n    impl_ = new "+name+"();"
-              once(old, "  } else if (type == "+kind+") {\n#ifdef __EMSCRIPTEN__\n"
-                   '    KALDI_WARN << "Pipe '+direction+' is not supported in browser builds.";\n'
-                   "    return false;\n#else\n    impl_ = new "+name+"();\n#endif")
-          pathlib.Path(sys.argv[2]).write_text(source)
-          PY
-          python3 /tmp/port-kaldi-browser-io.py src/util/kaldi-io.cc src/util/kaldi-io.browser.cc
-          printf '%s\n' 'd4ae232f8acbc61f6321ebed3b1745e7aeafef3876b2ea515348b97fbeb7d72c  src/util/kaldi-io.browser.cc' | sha256sum --check
-          mv src/util/kaldi-io.browser.cc src/util/kaldi-io.cc
-          rm /tmp/port-kaldi-browser-io.py
-          cd ..
-          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 30 --max-filesize 300000 'https://codeload.github.com/alphacep/vosk-api/tar.gz/7012103b3bc7a3da67faf9eb452991e60fcd8af7' -o vosk.tar.gz
-          printf '%s\n' 'c318b09c7329a9ea381005ebad59ae7a9cc723e38a679664f8f506d7fbc2fffd  vosk.tar.gz' | sha256sum --check
-          test "$(wc -c < vosk.tar.gz)" -eq 276263
-          # Only the native source and notice; exclude training symlink paths.
-          tar --no-same-owner --no-same-permissions -xzf vosk.tar.gz vosk-api-7012103b3bc7a3da67faf9eb452991e60fcd8af7/src vosk-api-7012103b3bc7a3da67faf9eb452991e60fcd8af7/COPYING
-          rm vosk.tar.gz
-          mkdir -p port/src
-          ln -s ../vosk-api-7012103b3bc7a3da67faf9eb452991e60fcd8af7 port/vosk
-          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 30 --max-filesize 8192 'https://raw.githubusercontent.com/ccoreilly/vosk-browser/4b8eb257503108d96819854d3984372903c2259e/src/bindings.cc' -o bindings.cc
-          cat > port-native-binding.py <<'PY'
-          #!/usr/bin/env python3
-          # Derive the tracked port only from the exact licensed wrapper input.
-          import hashlib, pathlib, re, sys
-          raw=pathlib.Path(sys.argv[1]).read_bytes()
-          blob=hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
-          if blob!="4ea26d5b9dc02ada9e10d34d077cc1e69f96123d":
-           raise ValueError("Unexpected wrapper binding Git blob")
-          s=raw.decode()
-          def one(pattern,replacement):
-           global s
-           s,n=re.subn(pattern,replacement,s,flags=re.S)
-           if n!=1: raise ValueError("Unexpected binding shape")
-          one(r'#include "utils\.h"\n','')
-          one(r'struct ArchiveHelperWrapper.*?\n};\n\n','')
-          one(r'    class_<ArchiveHelper>.*?\n        ;\n\n','')
-          one(r'raw_destructor<Model>\(Model\* ptr\) \{ /\* do nothing \*/ \}',
-              'raw_destructor<Model>(Model* ptr) { if (ptr) ptr->Unref(); }')
-          one(r'    KALDI_VLOG\(3\) << "AcceptWaveform received.*?;\n','')
-          if "ArchiveHelper" in s or 'utils.h' in s: raise ValueError("Archive API survived")
-          pathlib.Path(sys.argv[2]).write_text(s)
-          PY
-          python3 port-native-binding.py bindings.cc port/src/bindings.cc
-          printf '%s\n' '26296e3bd1558f1c4498b10ca45bdedc4766b4074560d2d85f473301cfb59865  port/src/bindings.cc' | sha256sum --check
-      - name: Stage verified numerical source only
-        shell: bash
-        run: |
+          d="${1:?temporary browser workspace}"
+          test -d "$d"
+          v='156.0.8078.149-1~deb13u1'
+          base=https://deb.debian.org/debian-security/pool/updates/main/c/chromium
+          cd "$d"
+          curl -fsS --proto '=https' --max-time 70 --max-filesize 31684904 "$base/chromium-common_${v}_amd64.deb" -o common.deb
+          curl -fsS --proto '=https' --max-time 100 --max-filesize 69380648 "$base/chromium-headless-shell_${v}_amd64.deb" -o headless.deb
+          printf '%s\n' 'e2fc6da8ca5ca6687f22335ab1033a345b8ca5e9035c51f35b7ba5c4e97110e3  common.deb' '69e83eee93fb1d87e8a8886f8730fc1749c1179d5560fe1fddd6d91b43e6a267  headless.deb' | sha256sum --check
+          mkdir tree
+          dpkg-deb -x common.deb tree
+          dpkg-deb -x headless.deb tree
+          b="$PWD/tree/usr/lib/chromium/chromium-headless-shell"
+          test "$("$b" --version)" = 'Chromium 156.0.8078.149'
+          CAPTION_PUBLIC_SOURCE_0
+          cat > stage-playwright.sh <<'CAPTION_PUBLIC_SOURCE_1'
+          #!/usr/bin/env bash
           set -euo pipefail
-          cd "$RUNNER_TEMP/caption-openfst-source"
-          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 60 --max-filesize 15000000 'https://gitlab.inria.fr/multispeech/kaldi.web/clapack-wasm/-/archive/a24a1c96415b1f39053be724012512d02bef904d/clapack-wasm-a24a1c96415b1f39053be724012512d02bef904d.tar.gz' -o clapack.tar.gz
-          printf '%s\n' 'fb723787ac81466363737b5323ac08f33e376f845ecbca6232d957d6487dae0b  clapack.tar.gz' | sha256sum --check
-          tar --no-same-owner --no-same-permissions -xzf clapack.tar.gz
-          rm clapack.tar.gz
-          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 30 --max-filesize 2500000 'https://raw.githubusercontent.com/ccoreilly/vosk-browser/4b8eb257503108d96819854d3984372903c2259e/builder/clapack-wasm.patch' -o clapack.patch
-          test "$(wc -c < clapack.patch)" -eq 2376825
-          test "$(git hash-object clapack.patch)" = aa011915282a5505b5da3ccf34c8f0f1f7f6f316
-          cd clapack-wasm-a24a1c96415b1f39053be724012512d02bef904d
-          git apply --check ../clapack.patch
-          git apply ../clapack.patch
-      - name: Build pinned prerequisites and link archive-free worker offline
-        shell: bash
-        run: |
+          cd "${1:?empty fixture workspace}"
+          mkdir node_modules
+          stage() {
+            local name="$1" expected="$2" out
+            out="$name.tgz"
+            curl -fsS --proto '=https' --max-time 40 --max-filesize 12000000 \
+              "https://registry.npmjs.org/$name/-/$name-1.58.2.tgz" -o "$out"
+            test "$(openssl dgst -sha512 -binary "$out" | openssl base64 -A)" = "$expected"
+            mkdir "node_modules/$name"
+            tar --extract --gzip --file "$out" --strip-components=1 --directory "node_modules/$name" \
+              --no-same-owner --no-same-permissions
+            rm "$out"
+          }
+          stage playwright 'vA30H8Nvkq/cPBnNw4Q8TWz1EJyqgpuinBcHET0YVJVFldr8JDNiU9LaWAE1KqSkRYazuaBhTpB5ZzShOezQ6A=='
+          stage playwright-core 'yZkEtftgwS8CsfYo7nm0KE8jsvm6i/PTgVtB8DL726wNf6H2IMsDuxCpJj59KDaxCtSnrWan2AeDqM7JBaultg=='
+          CAPTION_PUBLIC_SOURCE_1
+          cat > run-loopback-only.sh <<'CAPTION_PUBLIC_SOURCE_2'
+          #!/usr/bin/env bash
+          # Intended ONLY for a fresh isolated GitHub-hosted Ubuntu runner. No global sysctl/AppArmor changes.
           set -euo pipefail
-          d="$RUNNER_TEMP/caption-openfst-source"
-          docker pull --platform linux/amd64 "$IMAGE"
-          docker run --rm --platform linux/amd64 --network none --cap-drop ALL --security-opt=no-new-privileges --read-only --user "$(id -u):$(id -g)" --pids-limit 256 --memory 3g --tmpfs /tmp:rw,nosuid,nodev,size=256m -e HOME=/tmp -e LANG=C -e TZ=UTC -e SOURCE_DATE_EPOCH=1609459200 -v "$d:/work:rw" -w /work --entrypoint /bin/bash "$IMAGE" -euc '
-            set -o pipefail
-            emcc --version | grep -F "2.0.29 (28ca7fb7ce895b21013212e4644a5794a15a76f9)"
-            k=/work/kaldi-6417ac1dece94783e80dfbac0148604685d27579
-            n=/work/clapack-wasm-a24a1c96415b1f39053be724012512d02bef904d
-            p="$k/tools/openfst"
-            test ! -e "$p"
-            date -u
-            echo "::group::OpenFST configured static core/ngram"
-            cd /work/openfst-30e2df4484a1b263a6303f3c83146db063ebaa20
-            autoreconf -i > /tmp/autoreconf.log 2>&1 || { tail -n 55 /tmp/autoreconf.log; exit 1; }
-            emconfigure ./configure --prefix="$p" --enable-static --disable-shared --enable-far --enable-ngram-fsts --enable-lookahead-fsts --with-pic CXX=em++ CXXFLAGS="-g0 -O2" > /tmp/fst-configure.log 2>&1 || { tail -n 55 /tmp/fst-configure.log; exit 1; }
-            (
-              emmake make -j2 -C src/lib libfst.la install-libLTLIBRARIES &&
-              emmake make -j2 -C src/extensions/ngram libfstngram.la install-libLTLIBRARIES &&
-              emmake make -C src/include install-nobase_includeHEADERS
-            ) > /tmp/fst-build.log 2>&1 || { tail -n 70 /tmp/fst-build.log; exit 1; }
-            test -s "$p/include/fst/types.h"
-            sha256sum "$p/lib/libfst.a" "$p/lib/libfstngram.a"
-            echo "::endgroup::"
-            date -u
-            echo "::group::Numerical archive hashes"
-            cd "$n"
-            make libf2c blas cblas clapack > /tmp/numerical.log 2>&1 || { tail -n 70 /tmp/numerical.log; exit 1; }
-            printf "%s\n" \
-              "ba5371f12fbee98fad480487b154d13efbcc204f27c11aff1f54dbf4ff42fd0b  CLAPACK-3.2.1/lapack.a" \
-              "f63489e0bad736f556ce68680e48766739fbbbf6fca85062093a9b5840ef62ed  CLAPACK-3.2.1/libcblaswr.a" \
-              "0d60ee7a46ff808401c2ca0001f68d37ee8625168a8d0f2509c02a3b5c8ea7c1  CBLAS/lib/cblas.a" \
-              "060bc4e0ff760e819a282df2c242751cbee62e98ccdb96a9c672342c4d716dbf  f2c_BLAS-3.8.0/blas.a" \
-              "4ca0d3ed6b8fb627220ee4b263a858e76c7e59aedc81f9ddc1566d7ad7b0f2b9  libf2c/libf2c.a" | sha256sum --check
-            echo "::endgroup::"
-            date -u
-            echo "::group::Kaldi relocatable inputs"
-            cd "$k/src"
-            CC=emcc CXX=em++ CXXFLAGS=-O3 LDFLAGS=-O3 emconfigure ./configure --use-cuda=no --static --static-fst=yes --fst-version=1.8.0 --clapack-root="$n/CLAPACK-3.2.1" --fst-root="$p" > /tmp/kaldi-configure.log 2>&1 || { tail -n 70 /tmp/kaldi-configure.log; exit 1; }
-            for t in base matrix util cudamatrix tree fstext gmm hmm lat lm transform chain decoder feat ivector nnet2 nnet3 rnnlm online2; do
-              # Relocatable object rule only; final linkage below rejects every undefined symbol.
-              EMMAKEN_CFLAGS="-r -s ERROR_ON_UNDEFINED_SYMBOLS=0 -Wl,--allow-undefined" emmake make -j2 -C "$t" CC=emcc CXX=em++ "kaldi-$t.bc" > /tmp/kaldi-build.log 2>&1 || { tail -n 70 /tmp/kaldi-build.log; exit 1; }
-              name="$t/kaldi-$t.bc"
-              test -s "$name"
-              magic=$(od -An -tx1 -N4 "$name" | tr -d " \n")
-              case "$magic" in 0061736d|4243c0de) ;; *) exit 4;; esac
-              sha256sum "$name"
-            done
-            echo "::endgroup::"
-            date -u
-            echo "::group::Strict linker"
-            # The wrapper names these 16 inputs. Extra chain/nnet2 are staged, but
-            # unresolved strict symbols must be reviewed before changing link inputs.
-            libs=()
-            for t in base cudamatrix decoder feat fstext gmm hmm ivector lat lm matrix nnet3 online2 rnnlm transform tree util; do libs+=("$k/src/$t/kaldi-$t.bc"); done
-            libs+=("$n/CLAPACK-3.2.1/lapack.a" "$n/CLAPACK-3.2.1/libcblaswr.a" "$n/CBLAS/lib/cblas.a" "$n/f2c_BLAS-3.8.0/blas.a" "$n/libf2c/libf2c.a" "$p/lib/libfst.a" "$p/lib/libfstngram.a")
-            cd /work
-            mkdir strict-out
-            objs=()
-            for s in port/src/bindings.cc port/vosk/src/recognizer.cc port/vosk/src/model.cc port/vosk/src/spk_model.cc port/vosk/src/vosk_api.cc port/vosk/src/language_model.cc; do
-              name=$(basename "$s" .cc)
-              em++ -std=c++17 -O2 -Wno-unused-function -DHAVE_CLAPACK -DKALDI_DOUBLEPRECISION=0 -I"$k/tools/CLAPACK" -I"$k/src" -I"$p/include" -c "$s" -o "strict-out/$name.o"
-              objs+=("strict-out/$name.o")
-            done
-            # Emscripten 2.0.29 filters -Map and --Map by the unsupported -M prefix.
-            # Record the actual wasm-ld argv printed by the compiler instead of a link map.
-            em++ -v --bind -O2 "${objs[@]}" "${libs[@]}" \
-              -s ERROR_ON_UNDEFINED_SYMBOLS=1 -s ALLOW_MEMORY_GROWTH=1 -s MODULARIZE=1 -s EXPORT_ES6=1 \
-              -s EXPORT_NAME=LoadVosk -s ENVIRONMENT=worker -s "EXPORTED_RUNTIME_METHODS=[\"FS\"]" \
-              -s "EXPORTED_FUNCTIONS=[\"_malloc\",\"_free\"]" -o strict-out/vosk-loader.mjs \
-              > /tmp/vosk-link.log 2>&1 || { tail -n 70 /tmp/vosk-link.log; exit 1; }
-            grep -F "\"/emsdk/upstream/bin/wasm-ld\" " /tmp/vosk-link.log > strict-out/vosk-link.trace
-            test "$(wc -l < strict-out/vosk-link.trace)" -eq 1
-            grep -F "strict-out/vosk-loader.wasm " strict-out/vosk-link.trace > /dev/null
-            test "$(od -An -tx1 -N4 strict-out/vosk-loader.wasm | tr -d " \n")" = 0061736d
-            for f in strict-out/vosk-loader.{mjs,wasm} strict-out/vosk-link.trace; do test -s "$f"; done
-            if grep -Eiq "libarchive|ArchiveHelper|archive_(read|write)_|downloadAndExtract|popen|pclose|IDBFS|vosk-link\.map" strict-out/vosk-loader.mjs strict-out/vosk-link.trace; then
-              echo "Legacy parser/persistent loader or bad map operand in strict link"; exit 5
-            fi
-            node -e "const f=require(\"fs\");const m=new WebAssembly.Module(f.readFileSync(\"strict-out/vosk-loader.wasm\"));const imports=WebAssembly.Module.imports(m);if(imports.some(x=>/libarchive|ArchiveHelper|archive_(read|write)_|downloadAndExtract|popen|pclose|IDBFS/i.test(x.module+\".\"+x.name)))process.exit(5);console.log(JSON.stringify({wasmImportCount:imports.length,wasmExportCount:WebAssembly.Module.exports(m).length,legacyMarkersAbsent:true}));"
-            wc -c strict-out/vosk-loader.{mjs,wasm} strict-out/vosk-link.trace
-            sha256sum strict-out/vosk-loader.{mjs,wasm} strict-out/vosk-link.trace
-            echo "::endgroup::"
-            date -u
-            printf "\nStrict link only. No browser, model/audio, uploads, deployment, or production.\n"
-          '
+          test "$#" -ge 1
+          test -n "${RUNNER_TEMP:?}"
+          test -n "${RUNNER_USER:=$(id -un)}"
+          ns="caption-review-$$"
+          cleanup(){ sudo -n ip netns del "$ns"; }
+          sudo -n ip netns add "$ns"
+          trap cleanup EXIT
+          sudo -n ip -n "$ns" link set lo up
+          test "$(sudo -n ip -n "$ns" -o link show | wc -l)" -eq 1
+          test -z "$(sudo -n ip -n "$ns" route show default)"
+          test -z "$(sudo -n ip -n "$ns" -6 route show default)"
+          sudo -n ip netns exec "$ns" runuser -u "$RUNNER_USER" -- env -i \
+            HOME="$HOME" LANG=C PATH="$PATH" \
+            PLAYWRIGHT_ENTRY="${PLAYWRIGHT_ENTRY:?}" VERIFIED_CHROMIUM_PATH="${VERIFIED_CHROMIUM_PATH:?}" \
+            timeout -k 8s 120s "$@"
+          CAPTION_PUBLIC_SOURCE_2
+          cat > browser-admission.mjs <<'CAPTION_PUBLIC_SOURCE_3'
+          import assert from 'node:assert/strict';
+          import {createServer} from 'node:http';
+          import {pathToFileURL} from 'node:url';
+          const {chromium}=await import(pathToFileURL(process.env.PLAYWRIGHT_ENTRY));
+          assert.ok(process.env.VERIFIED_CHROMIUM_PATH);
+          const files={
+            '/': ['text/html','<!doctype html><title></title><script src="/start.js"></script>'],
+            '/start.js': ['text/javascript', 'new Worker("/fixture.js").onmessage=e=>document.title=JSON.stringify(e.data);'],
+            '/fixture.js': ['text/javascript', "let allowsEval=false;try{new Function('return 1')();allowsEval=true}catch(e){if(e.name!=='EvalError')throw e;}WebAssembly.compile(Uint8Array.of(0,97,115,109,1,0,0,0)).then(()=>postMessage({allowsEval,wasm:true}));"],
+          };
+          const server=createServer((req,res)=>{
+            if(req.method!=='GET'||req.headers.cookie||req.headers.authorization||!Object.hasOwn(files,req.url))return res.writeHead(404).end();
+            const [type,body]=files[req.url];
+            res.writeHead(200,{'Content-Type':type,'Content-Security-Policy':"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'",'Permissions-Policy':'microphone=(), camera=()'}).end(body);
+          });
+          await new Promise(done=>server.listen(0,'127.0.0.1',done));
+          let b;
+          try {
+            b=await chromium.launch({headless:true,chromiumSandbox:true,executablePath:process.env.VERIFIED_CHROMIUM_PATH});
+            assert.equal(b.version(),'156.0.8078.149');
+            const context=await b.newContext({permissions:[]});
+            const origin='http://127.0.0.1:'+server.address().port;
+            const outside=[];
+            await context.route('**/*',r=>{
+              if(new URL(r.request().url()).origin===origin)return r.continue();
+              outside.push(true);return r.abort();
+            });
+            const page=await context.newPage();
+            await page.goto(origin);
+            await page.waitForFunction(()=>document.title.length>0,null,{timeout:5000});
+            assert.deepEqual(JSON.parse(await page.title()),{allowsEval:false,wasm:true});
+            assert.deepEqual(outside,[]);
+            console.log(JSON.stringify({chromium:b.version(),explicitBrowserSandbox:true,workerWasmAllowed:true,jsEvalBlocked:true}));
+          } finally {
+            await b?.close();
+            await new Promise(done=>server.close(done));
+          }
+          CAPTION_PUBLIC_SOURCE_3
+          printf '%s\n' '218786de68d7ff1a1b9faf0e09893691992dd5c83442ee243dcba95910d9e6ee  verify-debian-chromium.sh' '46adf227b30a5757e20eaac7f1bf6ce5eb453d58b8604f4ae4897153870b0514  stage-playwright.sh' 'b2b7ee53917fc6c018c7139c57b9334bf10de78d370f5bfcc6b477c681950bd7  run-loopback-only.sh' '3dad4dcf8fca95c31b63f6c012e1003966dc0a972066f31a346600aed6b38521  browser-admission.mjs' | sha256sum --check
+          mkdir browser tools
+          bash verify-debian-chromium.sh "$d/browser"
+          bash stage-playwright.sh "$d/tools"
+          export PLAYWRIGHT_ENTRY="$d/tools/node_modules/playwright/index.mjs"
+          export VERIFIED_CHROMIUM_PATH="$d/browser/tree/usr/lib/chromium/chromium-headless-shell"
+          node --check browser-admission.mjs
+          bash run-loopback-only.sh "$(command -v node)" "$d/browser-admission.mjs"
+          echo 'Host sandbox admission only. No compilation, models, speech, uploads, or deployment.'
