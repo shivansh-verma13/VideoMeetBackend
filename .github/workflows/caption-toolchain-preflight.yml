@@ -96,6 +96,7 @@ jobs:
               emmake make -C src/include install-nobase_includeHEADERS
             ) > /tmp/fst-build.log 2>&1 || { tail -n 65 /tmp/fst-build.log; exit 1; }
             test -s /work/openfst-prefix/include/fst/fst.h
+            test -s /work/openfst-prefix/include/fst/types.h
             test -s /work/openfst-prefix/lib/libfst.a
             n=/work/clapack-wasm-a24a1c96415b1f39053be724012512d02bef904d
             (cd "$n"; make libf2c blas cblas clapack) > /tmp/numerical-build.log 2>&1 || { tail -n 75 /tmp/numerical-build.log; exit 1; }
@@ -118,7 +119,7 @@ jobs:
             EMMAKEN_CFLAGS="-r -s ERROR_ON_UNDEFINED_SYMBOLS=0 -Wl,--allow-undefined" emmake make -j2 -C matrix CC=emcc CXX=em++ kaldi-matrix.bc > /tmp/matrix-build.log 2>&1 || { tail -n 75 /tmp/matrix-build.log; exit 1; }
             test -s matrix/kaldi-matrix.bc
             sha256sum base/kaldi-base.bc matrix/kaldi-matrix.bc
-            em++ -std=c++17 -O1 -DHAVE_CLAPACK -DKALDI_DOUBLEPRECISION=0 -I. -I../tools/CLAPACK \
+            em++ -std=c++17 -O1 -DHAVE_CLAPACK -DKALDI_DOUBLEPRECISION=0 -I. -I../tools/CLAPACK -I/work/openfst-prefix/include \
               /work/matrix-probe.cc base/kaldi-base.bc matrix/kaldi-matrix.bc \
               "$n/CLAPACK-3.2.1/lapack.a" "$n/CLAPACK-3.2.1/libcblaswr.a" "$n/CBLAS/lib/cblas.a" "$n/f2c_BLAS-3.8.0/blas.a" \
               -s ERROR_ON_UNDEFINED_SYMBOLS=1 -s ENVIRONMENT=node -o /tmp/matrix-probe.js > /tmp/matrix-link.log 2>&1 || { tail -n 75 /tmp/matrix-link.log; exit 1; }
