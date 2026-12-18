@@ -1,5 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
+const textDigest = value => createHash("sha256").update(value).digest("hex");
 const id = v => typeof v === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(v);
 const key = (tenantId, roomId) => JSON.stringify([tenantId, roomId]);
 const recordingAllowed = s => s.active && s.roster.length > 0 &&
@@ -8,7 +9,7 @@ const recordingAllowed = s => s.active && s.roster.length > 0 &&
 // The collection is authoritative. Only the verified signaling service may call
 // setRoom. HTTP handlers can call setConsent only with their session principal.
 // A server-generated roomId must denote a single call, not be reused on redial.
-export function createConsentLedger(collection, { now = Date.now } = {}) {
+export function createConsentLedger(collection, { now = Date.now, reviewCorrections = false } = {}) {
   async function setRoom({ tenantId, roomId, roster, rosterSequence }) {
     if (!id(tenantId) || !id(roomId) || !Array.isArray(roster) || roster.length > 30 ||
       !Number.isSafeInteger(rosterSequence) || rosterSequence < 0 || !roster.every(id) || new Set(roster).size !== roster.length) throw Error("invalid_roster");
@@ -111,19 +112,64 @@ export function createConsentLedger(collection, { now = Date.now } = {}) {
       const segments = state.snapshot?.segments ?? [];
       const existing = segments.find(segment => segment.speakerId === principal.accountId &&
         segment.streamId === streamId && segment.ordinal === ordinal);
-      if (existing) return existing.text === utterance
+      if (existing) return (existing.originalDigest ?? textDigest(existing.text)) === textDigest(utterance)
         ? { revision: existing.addedInRevision, segmentId: existing.segmentId } : null;
       if (segments.length >= 80) return null;
       const revision = (state.snapshot?.revision ?? -1) + 1;
       const segment = { segmentId: randomUUID(), speakerId: principal.accountId, streamId, ordinal,
         text: utterance, receivedAt: new Date().toISOString(), addedInRevision: revision };
       const next = { ...state, version: state.version + 1,
-        snapshot: { kind: "speech", revision, segments: [...segments, segment] } };
+        snapshot: { ...state.snapshot, kind: "speech", revision, segments: [...segments, segment] } };
       if ((await collection.replaceOne({ _id, version: state.version }, next)).modifiedCount === 1) {
         return { revision, segmentId: segment.segmentId };
       }
     }
     throw Error("consent_contention");
+  }
+
+  // Private review seam only; no HTTP or Socket.IO route mounts this method.
+  // An explicit, self-authored correction changes the current revision under
+  // the same CAS boundary as consent. History is available only by exact citation.
+  async function correctSpeech(principal, { roomId, epoch, revision, segmentId, text, confirmation } = {}) {
+    if (!reviewCorrections || !validRequest(principal, roomId, epoch, revision) ||
+        revision >= Number.MAX_SAFE_INTEGER || !id(segmentId) ||
+        confirmation !== "confirm-transcript-correction" ||
+        typeof text !== "string" || !text.trim() || text.length > 1000) return null;
+    const _id = key(principal.tenantId, roomId);
+    const replacement = text.trim();
+    for (let i = 0; i < 8; i++) {
+      const state = await collection.findOne({ _id });
+      if (!state || state.epoch !== epoch || !state.roster.includes(principal.accountId)) return null;
+      const slot = state.active ? "snapshot" : "finalized";
+      const current = state[slot];
+      if (state.active ? !canRead(state, principal, epoch) : !(current?.expiresAt > now())) return null;
+      if (current?.kind !== "speech" || current.revision !== revision) return null;
+      const segment = current.segments.find(s => s.segmentId === segmentId);
+      const history = current.correctionHistory ?? [];
+      if (segment?.speakerId !== principal.accountId || segment.text === replacement ||
+          history.length >= 8) return null;
+      const nextRevision = revision + 1;
+      const corrected = { ...segment, text: replacement, correctedInRevision: nextRevision,
+        originalDigest: segment.originalDigest ?? textDigest(segment.text) };
+      const next = { ...state, version: state.version + 1, [slot]: {
+        ...current, revision: nextRevision,
+        segments: current.segments.map(s => s.segmentId === segmentId ? corrected : s),
+        correctionHistory: [...history, { revision, segments: current.segments }] } };
+      if ((await collection.replaceOne({ _id, version: state.version }, next)).modifiedCount === 1)
+        return { revision: nextRevision, segmentId };
+    }
+    throw Error("consent_contention");
+  }
+
+  async function readExactHistoricalCitation(principal, { roomId, epoch, revision, segmentId } = {}) {
+    if (!reviewCorrections || !validRequest(principal, roomId, epoch, revision) || !id(segmentId)) return null;
+    const state = await collection.findOne({ _id: key(principal.tenantId, roomId) });
+    if (!state || state.epoch !== epoch || !state.roster.includes(principal.accountId)) return null;
+    const snapshot = state.active ? state.snapshot : state.finalized;
+    if (state.active ? !canRead(state, principal, epoch) : !(snapshot?.expiresAt > now())) return null;
+    const historical = snapshot?.correctionHistory?.find(item => item.revision === revision);
+    const segment = historical?.segments?.find(item => item.segmentId === segmentId);
+    return segment ? { revision, segmentId, text: segment.text, superseded: true } : null;
   }
 
   // Meeting participation/recording is not permission to retain a recap.
@@ -168,7 +214,7 @@ export function createConsentLedger(collection, { now = Date.now } = {}) {
     const state = await collection.findOne({ _id: key(principal.tenantId, roomId) });
     if (!state || state.active || state.epoch !== epoch || !state.roster.includes(principal.accountId) ||
         state.finalized?.revision !== revision || state.finalized.expiresAt <= now()) return null;
-    return { revision, segments: state.finalized.segments.map(segment => ({ ...segment })) };
+    return { revision, segments: state.finalized.segments.map(({ originalDigest, ...segment }) => segment) };
   }
 
   // Withdraw atomically with the active epoch's opts or a sealed recap. This
@@ -191,8 +237,8 @@ export function createConsentLedger(collection, { now = Date.now } = {}) {
     if (!validRequest(principal, roomId, epoch, revision)) return null;
     const state = await collection.findOne({ _id: key(principal.tenantId, roomId) });
     if (!canRead(state, principal, epoch) || state.snapshot?.revision !== revision) return null;
-    return { revision, segments: state.snapshot.segments.map(segment => ({ ...segment })) };
+    return { revision, segments: state.snapshot.segments.map(({ originalDigest, ...segment }) => segment) };
   }
 
-  return { setRoom, setConsent, authorize, readConsent, ingest, appendSpeech, readRevision, allowPostCallRecap, finishForPostCallRecap, readFinalizedSpeech, withdrawPostCallRecap };
+  return { setRoom, setConsent, authorize, readConsent, ingest, appendSpeech, correctSpeech, readExactHistoricalCitation, readRevision, allowPostCallRecap, finishForPostCallRecap, readFinalizedSpeech, withdrawPostCallRecap };
 }
