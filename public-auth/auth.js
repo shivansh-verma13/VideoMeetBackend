@@ -64,7 +64,8 @@ export function authConfig(env = process.env) {
 const handleAsync = (fn) => (req, res, next) => Promise.resolve().then(() => fn(req,res,next)).catch(next);
 
 // Persist registered identities, session hashes and throttle counters when configured.
-export function createAuthRouter(config, { now = Date.now, maxAttempts = 5, onSessionsChanged = () => {}, store: externalStore, browserOrigin = () => config?.origin } = {}) {
+export function createAuthRouter(config, { now = Date.now, maxAttempts = 5, onSessionsChanged = () => {}, store: externalStore, browserOrigin = () => config?.origin,
+    sessionDeadline=Infinity, dedicatedSyntheticCookie=false } = {}) {
   const router = express.Router();
   if (config?.mongoUri && !externalStore) throw new Error("Staging authentication storage was not initialized.");
   const store = config && (externalStore ?? openAuthStore(config.dbPath ?? undefined));
@@ -72,7 +73,9 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5, onSe
   const dummy = { salt: randomBytes(16), expected: randomBytes(64) };
   const duration = 8 * 60 * 60 * 1000;
   const retryWindow = 60 * 1000;
-  const COOKIE = cookieName(config?.secure ?? true);
+  if(sessionDeadline!==Infinity&&!Number.isSafeInteger(sessionDeadline))throw new TypeError("Invalid session deadline");
+  if(dedicatedSyntheticCookie&&(!config?.secure||!Number.isSafeInteger(sessionDeadline)))throw new TypeError("Invalid synthetic cookie setup");
+  const COOKIE = dedicatedSyntheticCookie ? "__Host-videomeet_synthetic_session" : cookieName(config?.secure ?? true);
   const cookieOptions = { httpOnly: true, path: "/", secure: config?.secure ?? true, sameSite: "strict" };
   let runningVerifications = 0;
 
@@ -100,6 +103,7 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5, onSe
   const identity = (user) => user ? { authenticated: true, user } : { authenticated: false };
 
   async function consumeSession(req, remove = false) {
+    if(now()>=sessionDeadline)return null;
     const token = readToken(req.headers.cookie, COOKIE);
     if (!token) return null;
     const id = hash(token);
@@ -111,13 +115,16 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5, onSe
   router.close = () => store?.close();
 
   async function startSession(req, res, user, status = 200, verification) {
-    const time = now();
+    const time = now(), expires=Math.min(time+duration,sessionDeadline);
+    if(expires<=time)return res.status(503).json({ error: "AUTH_UNAVAILABLE" });
     await consumeSession(req, true);
     const token = randomBytes(32).toString("hex");
-    if (!await store.addSession(hash(token), user, time + duration, time, verification)) {
+    if (!await store.addSession(hash(token), user, expires, time, verification)) {
       return res.status(503).json({ error: "AUTH_UNAVAILABLE" });
     }
-    return res.status(status).cookie(COOKIE, token, { ...cookieOptions, maxAge: duration }).json(identity(user));
+    const maxAge=sessionDeadline===Infinity?duration:expires-now();
+    if(maxAge<=0)return res.status(503).json({ error: "AUTH_UNAVAILABLE" });
+    return res.status(status).cookie(COOKIE, token, { ...cookieOptions, maxAge }).json(identity(user));
   }
 
   router.get("/session", handleAsync(async (req, res) => {

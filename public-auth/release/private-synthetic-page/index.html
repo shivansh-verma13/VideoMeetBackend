@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VideoMeet fictional rehearsal</title>
+<script src="/private-synthetic-review/review.js" type="module"></script></head>
+<body><main>
+<h1>VideoMeet · private fictional rehearsal</h1>
+<p>One scripted line. No live call, microphone, camera, recording, or Notes export.</p>
+<p>Open this page in two separate browser profiles: one as the assigned host and one as the assigned guest.</p>
+<form id="sign-in" method="post" action="/private-synthetic-review/login" autocomplete="off">
+  <label>Fictional account <input name="username" required maxlength="64" autocomplete="off"></label>
+  <label>Password <input name="password" type="password" required maxlength="256" autocomplete="off"></label>
+  <button type="submit">Sign in</button>
+</form>
+<section id="workflow" hidden>
+  <p id="account"></p>
+  <h2>1. Consent and ask</h2>
+  <p>Both participants: allow the scripted text. Then the host reveals and confirms the line.</p>
+  <button type="button" data-action="consent">Allow scripted text</button>
+  <button type="button" data-action="reveal" data-host hidden>Reveal the scripted line</button>
+  <button type="button" data-action="confirm-line" data-host hidden>Confirm the scripted line</button>
+  <label for="question">Question about the fictional demo</label>
+  <input id="question" maxlength="250" placeholder="Which day did the fictional demo move to?">
+  <button type="button" data-action="during">Ask during the rehearsal</button>
+  <h2>2. Retain and review</h2>
+  <p>After both approve retention, the host can finish. The recap does not save or send anything.</p>
+  <button type="button" data-action="retain">Approve retaining this scripted recap</button>
+  <button type="button" data-action="finish" data-host hidden>Finish and seal the recap</button>
+  <button type="button" data-action="after">Ask about the retained transcript</button>
+  <button type="button" data-action="recap">Read the cited recap</button>
+  <button type="button" data-action="brief">Read the brief for a next rehearsal</button>
+  <button type="button" data-action="withdraw">Withdraw retained consent</button>
+  <section data-host hidden>
+    <h2>3. Check Notes authorization</h2>
+    <p>Nothing is sent to Notes. Preview the recap, approve it, then opt in separately.</p>
+    <button type="button" data-action="notes-preview">Preview Notes draft</button>
+    <button type="button" data-action="notes-approve">Approve this recap</button>
+    <button type="button" data-action="notes-opt-in">Allow Notes export in this rehearsal</button>
+    <label>Test receipt <input id="proposal" maxlength="64" autocomplete="off"></label>
+    <button type="button" data-action="notes-check">Check receipt (does not save)</button>
+  </section>
+  <button type="button" data-action="logout">Sign out</button>
+</section>
+<p id="status" role="status" aria-live="polite"></p>
+<section id="evidence" aria-label="Cited evidence"></section>
+<noscript>This isolated rehearsal needs JavaScript. Nothing has been saved.</noscript>
+</main></body></html>
