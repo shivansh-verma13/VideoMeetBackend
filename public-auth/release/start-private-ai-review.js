@@ -52,10 +52,27 @@ export function openPrivateAiReview(env,{uiDir=resolve("ui"),atlasAdapter}={}){
  }catch(e){store?.close();rmSync(dir,{force:true,recursive:true});throw e;}
 }
 
+export function privateAiStartupMode(env) {
+ const diagnostic=env.VIDEOMEET_REVIEWED_INGRESS_DIAGNOSTIC==="1";
+ const reviewed=env.VIDEOMEET_PRIVATE_REVIEWED_WEB==="1";
+ if(diagnostic&&reviewed)throw Error("Private review startup modes conflict");
+ return reviewed ? "reviewed" : diagnostic ? "diagnostic" : "baseline";
+}
+
 if(process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
  let startupStep="isolated-baseline";
  try{
-  if(process.env.VIDEOMEET_REVIEWED_INGRESS_DIAGNOSTIC==="1"){
+  let mode=privateAiStartupMode(process.env);
+  if(mode==="reviewed"){
+   startupStep="hosted-reviewed-boundary";
+   verifyPrivateStageBoundary(process.env);
+   startupStep="hosted-reviewed-release";
+   const {startPrivateReviewedHostedStage}=await import("./start-private-reviewed-hosted-stage.mjs");
+   const runtime=await startPrivateReviewedHostedStage(process.env);
+   if(!runtime?.server?.listening)throw Error("Private reviewed rehearsal unavailable");
+   console.log("Private reviewed meeting staging listener ready.");
+   for(const signal of ["SIGTERM","SIGINT"])process.once(signal,()=>void runtime.close().catch(()=>{process.exitCode=1;}));
+  }else if(mode==="diagnostic"){
    startupStep="staging-boundary";
    verifyPrivateStageBoundary(process.env);
    startupStep="diagnostic-module";
