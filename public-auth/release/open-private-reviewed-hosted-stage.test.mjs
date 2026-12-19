@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {mkdtemp,writeFile,rm} from "node:fs/promises";
+import {mkdir,mkdtemp,writeFile,rm} from "node:fs/promises";
 import {createHash,randomBytes,scryptSync} from "node:crypto";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
 import {once} from "node:events";
 import {request} from "node:http";
+import {gzipSync,gunzipSync} from "node:zlib";
 import {openPrivateReviewedHostedStage} from "./open-private-reviewed-hosted-stage.mjs";
 
 async function fixture(t){
@@ -25,10 +26,17 @@ async function fixture(t){
     const text=Buffer.from("fixture file "+file);await writeFile(join(directory,file),text);
     files.push({route,file,type,bytes:text.length,sha256:sha(text)});
   }
+  const model=Buffer.from("fictional pinned model bytes ".repeat(512));
+  const modelRoute="/caption-model-files/vosk-en-0.15/fixture";
+  await writeFile(join(directory,"fixture"),model);
+  files.push({route:modelRoute,file:"fixture",type:"application/octet-stream",bytes:model.length,sha256:sha(model)});
+  const modelWire=join(directory,"wire");
+  await mkdir(modelWire);
+  await writeFile(join(modelWire,"fixture.gz"),gzipSync(model));
   const manifest=Buffer.from(JSON.stringify({scope:"private-reviewed-caption-stage",files}));
   const manifestPath=join(directory,"assets.json");
   await writeFile(manifestPath,manifest);
-  const assetConfig={directory,manifestPath,manifestSha256:sha(manifest)};
+  const assetConfig={directory,manifestPath,manifestSha256:sha(manifest),modelWire};
   const makeUser=()=>{const password=randomBytes(24).toString("hex"),salt=randomBytes(16);
     return {password,hash:salt.toString("hex")+":"+scryptSync(password,salt,64).toString("hex")};};
   const user=makeUser();
@@ -54,10 +62,10 @@ async function fixture(t){
   };
   const collection={findOne:async()=>null,insertOne:async()=>{seen.writes++;},replaceOne:async()=>{seen.writes++;return {modifiedCount:0};}};
   const cfg={env,evidence,assetConfig,collection,relay,now};
-  return {cfg,now,expire:()=>{time+=90000;},seen,host,origin,user};
+  return {cfg,now,expire:()=>{time+=90000;},seen,host,origin,user,model,modelRoute};
 }
 test("joined hosted shell requires approved exact package and mounts only staged routes",async t=>{
-  const f=await fixture(t),{cfg,seen,host,origin,user}=f;
+  const f=await fixture(t),{cfg,seen,host,origin,user,model,modelRoute}=f;
   await assert.rejects(openPrivateReviewedHostedStage({...cfg,evidence:{...cfg.evidence,httpsEdgeObserved:false}}),/not admitted/);
   const runtime=await openPrivateReviewedHostedStage(cfg);
   runtime.server.listen(0,"127.0.0.1");await once(runtime.server,"listening");
@@ -70,7 +78,7 @@ test("joined hosted shell requires approved exact package and mounts only staged
       const req=request(root+path,{method,headers:{Host:host,Origin:origin,"Sec-Fetch-Site":"same-origin",
         "X-Forwarded-Proto":"https","Cf-Ray":"1234abcdefab-BOM","Content-Type":"application/json",...extra}},res=>{
         const chunks=[];res.on("data",b=>chunks.push(b));res.on("end",()=>done({
-          status:res.statusCode,cookie:res.headers["set-cookie"]?.[0],data:Buffer.concat(chunks)}));
+          status:res.statusCode,headers:res.headers,cookie:res.headers["set-cookie"]?.[0],data:Buffer.concat(chunks)}));
       });
       req.on("error",fail);req.end(body===undefined?undefined:JSON.stringify(body));
     });
@@ -81,6 +89,20 @@ test("joined hosted shell requires approved exact package and mounts only staged
   const login=await send("POST","/auth/login",{username:"fictional-ai-host",password:user.password});
   assert.equal(login.status,200);
   const Cookie=login.cookie.split(";")[0];
+  const gzipHeaders={"Accept-Encoding":"gzip"};
+  assert.equal((await send("GET",modelRoute,undefined,gzipHeaders)).status,404);
+  const zipped=await send("GET",modelRoute,undefined,{...gzipHeaders,Cookie});
+  assert.equal(zipped.status,200);
+  assert.equal(zipped.headers["content-encoding"],"gzip");
+  assert.equal(zipped.headers["cache-control"],"no-store");
+  assert.equal(zipped.headers["vary"],"Accept-Encoding");
+  assert.deepEqual(gunzipSync(zipped.data),model);
+  assert.ok(zipped.data.length<model.length);
+  assert.equal((await send("GET",modelRoute+".gz",undefined,{...gzipHeaders,Cookie})).status,404);
+  const plain=await send("GET",modelRoute,undefined,{"Accept-Encoding":"identity",Cookie});
+  assert.equal(plain.status,200);
+  assert.equal(plain.headers["content-encoding"],undefined);
+  assert.deepEqual(plain.data,model);
   assert.equal((await send("GET","/__caption-review/vosk-loader.wasm",undefined,{Cookie})).status,200);
   assert.equal((await send("POST","/__private-review/socket-ticket",{},{Cookie})).status,404);
   const lease=await send("POST","/__private-review/relay-lease",{},{Cookie});
