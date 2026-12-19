@@ -1,4 +1,4 @@
-import { createCitedAnswerComposer } from "./cited-answer-composer.mjs";
+import { createCitedAnswerComposer, terms } from "./cited-answer-composer.mjs";
 import { createStagedHybridRetrieval } from "./staged-hybrid-retrieval.mjs";
 
 // Call context and optional candidate providers are supplied by the server.
@@ -20,9 +20,8 @@ export function createSpeechCitedAnswer(ledger, { finalized = false, hybrid } = 
     const lexical = async (p, { query }) => {
       const snapshot = await resolveSnapshot(p);
       const segments = snapshot?.segments.filter(s => typeof s.speakerId === "string") ?? [];
-      const tokens = text => new Set(text.toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) ?? []);
-      const match = tokens(query);
-      const score = ({ text }) => [...tokens(text)].filter(token => match.has(token)).length;
+      const match = terms(query);
+      const score = ({ text }) => [...terms(text)].filter(token => match.has(token)).length;
       return segments.slice().reverse().map(s => ({
         score: score(s),
         ref: { type: "meetingSegment", meetingId: roomId, generation: epoch, revision, segmentId: s.segmentId },

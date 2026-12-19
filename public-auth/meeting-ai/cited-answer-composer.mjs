@@ -2,7 +2,7 @@
 // are supplied by the server's existing consent-scoped transcript repository.
 const id=x=>typeof x==="string"&&/^[A-Za-z0-9_-]{1,128}$/.test(x);
 const stop=new Set("a an and are at be can could did do does for from had has have how i in is it of on or our please should tell that the them there they to us was we were what when where which who why will with would you me about".split(" "));
-const terms=s=>new Set((s.toLowerCase().match(/[\p{L}\p{N}]{2,}/gu)||[]).filter(w=>!stop.has(w)));
+export const terms=s=>new Set((s.toLowerCase().match(/[\p{L}\p{N}]{2,}/gu)||[]).filter(w=>!stop.has(w)));
 const hasMutationRequest=s=>/^(?:please\s+)?(?:save|send|email|publish|schedule|delete|update|create|approve)\b/i.test(s.trim());
 const type="meetingSegment";
 const cannot=(reason)=>({status:"no_answer",reason,body:[],evidence:[],requiresApprovalForActions:true,actions:[],saved:false});
