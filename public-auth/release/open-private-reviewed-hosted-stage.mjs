@@ -13,14 +13,15 @@ import {openPrivateReviewedAuth} from "./private-reviewed-auth.mjs";
 import {openPrivateReviewedAssets} from "./private-reviewed-assets.mjs";
 import {openPrivateCaptionTransfer,sendPrivateCaptionAsset} from "./private-caption-transfer.mjs";
 import {openPrivateReviewedBaton} from "./private-reviewed-baton.mjs";
+import {createPrivateReviewedMediaWindow} from "./private-reviewed-media-window.mjs";
 import {createPrivateStageSignal} from "./private-stage-signal.mjs";
 import {createPrivateReviewedRenderIngress} from "./private-render-reviewed-ingress.mjs";
-import {createConsentLedger} from "../meeting-ai/consent-ledger.mjs";
-import {createVerifiedCallConsent} from "../meeting-ai/verified-call-consent.mjs";
+import {createConsentLedger} from "../meeting-ai/private-reviewed-consent-ledger.mjs";
+import {createVerifiedCallConsent} from "../meeting-ai/private-reviewed-call-consent.mjs";
 import {createHostedCaptionAdmission} from "../meeting-ai/hosted-caption-admission.mjs";
 import {createReviewedSpeechRoutes} from "../meeting-ai/reviewed-speech-routes.mjs";
 import {scopeReviewedMongo} from "../meeting-ai/scoped-reviewed-mongo.mjs";
-import {registerCallSignaling} from "../signaling.js";
+import {registerCallSignaling} from "../private-reviewed-signaling.js";
 
 const tenantId="private-reviewed-video-fixture";
 const exactRoutes=Object.freeze({consent:"consent","caption-feed":"feed","caption-lease":"lease",
@@ -51,7 +52,9 @@ export async function openPrivateReviewedHostedStage({env,evidence,assetConfig,c
       const user=await auth.sessionUser(req);
       return ingress.active() && accountIds.has(user?.id) ? user : null;
     };
-    const privateRelay=relay??openPrivateReviewedBaton({env,accounts:auth.accounts,approvedFreeUsage,endsAt:ingress.endsAt,now});
+    const privateRelay=relay??openPrivateReviewedBaton({env,accounts:auth.accounts,approvedFreeUsage,
+      endsAt:ingress.endsAt,now,
+      reserveMediaWindow:createPrivateReviewedMediaWindow({collection,endsAt:ingress.endsAt,now})});
     if(!privateRelay)throw Error("Private reviewed relay not enabled");
     signaling=createPrivateStageSignal({env,accounts:auth.accounts,sessionUser,deadline:ingress.endsAt,now,
       project:privateRelay.project,verifyPrivateRelay:privateRelay.verifyPrivateRelay,issueRelay:privateRelay.issueRelay,
