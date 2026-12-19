@@ -183,6 +183,20 @@ export function createVerifiedCallConsent({ledger, findVerifiedScope, now = Date
   }
   async function withLatestFictionalRecap(accountId, read, expected) {
     if (!id(accountId)) return null;
+    if (typeof ledger.locateLatestFictionalRecap==="function") {
+      const lookup=()=>expected ? ledger.locateFictionalRecap(accountId,expected,{ownerOnly:false}) :
+        ledger.locateLatestFictionalRecap(accountId);
+      const found=await lookup();
+      if (!found) return null;
+      const {expiresAt,...refs}=found;
+      const principal={tenantId:refs.tenantId,accountId};
+      const snapshot=await ledger.readFinalizedSpeech(principal,refs);
+      if (!snapshot) return null;
+      const result=await read(principal,refs,snapshot,{expiresAt});
+      const again=await lookup();
+      return again?.tenantId===refs.tenantId && again.roomId===refs.roomId && again.epoch===refs.epoch &&
+        again.revision===refs.revision && again.expiresAt===expiresAt && expiresAt>now() ? result : null;
+    }
     const pointer = latestFinalized.get(accountId);
     if (!pointer) return null;
     const {refs, expiresAt} = pointer;
@@ -222,6 +236,11 @@ export function createVerifiedCallConsent({ledger, findVerifiedScope, now = Date
   }
   async function withdrawLatestFictionalRecap(accountId, expected) {
     if (!id(accountId)) return false;
+    if (typeof ledger.locateLatestFictionalRecap==="function") {
+      const found=expected ? await ledger.locateFictionalRecap(accountId,expected,{ownerOnly:false}) : null;
+      if (!found) return false;
+      return ledger.withdrawPostCallRecap({tenantId:found.tenantId,accountId}, found);
+    }
     const pointer = latestFinalized.get(accountId);
     if (!pointer || pointer.expiresAt <= now() || pointer.refs.roomId !== expected.roomId ||
         pointer.refs.epoch !== expected.epoch || pointer.refs.revision !== expected.revision) return false;

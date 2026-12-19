@@ -20,6 +20,16 @@ export function scopeReviewedMongo(collection, tenantId) {
         active:false,"finalized.revision":revision,"finalized.expiresAt":{$gt:now}},
       {projection:{tenantId:1,roomId:1,epoch:1,roster:1,"finalized.revision":1,"finalized.fictionalOwnerId":1,"finalized.expiresAt":1}});
       return row && {tenantId:row.tenantId,roomId:row.roomId,epoch:row.epoch,roster:row.roster,...row.finalized};
+    },
+    async findLatestFictionalRecap({accountId,now}) {
+      if (!id(accountId) || !Number.isSafeInteger(now)) return null;
+      const row=await collection.findOne({tenantId,roster:accountId,active:false,
+        "finalized.fictionalOwnerId":{$type:"string"},"finalized.expiresAt":{$gt:now}},
+        {sort:{"finalized.expiresAt":-1,_id:1},
+        projection:{tenantId:1,roomId:1,epoch:1,roster:1,"finalized.revision":1,"finalized.fictionalOwnerId":1,"finalized.expiresAt":1}});
+      if (!row || row.tenantId!==tenantId || !Array.isArray(row.roster) || !row.roster.includes(accountId)) return null;
+      return {tenantId:row.tenantId,roomId:row.roomId,epoch:row.epoch,revision:row.finalized?.revision,
+        expiresAt:row.finalized?.expiresAt};
     }
   };
 }

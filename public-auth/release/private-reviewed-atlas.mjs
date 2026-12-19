@@ -46,7 +46,7 @@ export async function openPrivateReviewedAtlas({env,approvedAtlas,endsAt,now=Dat
     const live=filter=>({...filter,purgeAt:{$gt:new Date(now())}});
     return {collection:{
       findOne(filter,options={}) {
-        return open() ? collection.findOne(live(filter),{projection:options.projection,...reads}) : null;
+        return open() ? collection.findOne(live(filter),{projection:options.projection,sort:options.sort,...reads}) : null;
       },
       insertOne(value) {
         if(!open())throw fail();

@@ -195,6 +195,12 @@ export function createConsentLedger(collection, { now = Date.now } = {}) {
     return {tenantId:row.tenantId,roomId,epoch,revision,expiresAt:row.expiresAt};
   }
 
+  async function locateLatestFictionalRecap(accountId) {
+    if (!id(accountId) || typeof collection.findLatestFictionalRecap!=="function") return null;
+    const row=await collection.findLatestFictionalRecap({accountId,now:now()});
+    return row ? locateFictionalRecap(accountId,row,{ownerOnly:false}) : null;
+  }
+
   // Withdraw atomically with the active epoch's opts or a sealed recap. This
   // clears both the transcript and the ability to answer from its old citations.
   async function withdrawPostCallRecap(principal, { roomId, epoch } = {}) {
@@ -218,5 +224,5 @@ export function createConsentLedger(collection, { now = Date.now } = {}) {
     return { revision, segments: state.snapshot.segments.map(segment => ({ ...segment })) };
   }
 
-  return { setRoom, setConsent, authorize, readConsent, ingest, appendSpeech, readRevision, allowPostCallRecap, finishForPostCallRecap, readFinalizedSpeech, locateFictionalRecap, withdrawPostCallRecap };
+  return { setRoom, setConsent, authorize, readConsent, ingest, appendSpeech, readRevision, allowPostCallRecap, finishForPostCallRecap, readFinalizedSpeech, locateFictionalRecap, ...(typeof collection.findLatestFictionalRecap==="function" && {locateLatestFictionalRecap}), withdrawPostCallRecap };
 }
