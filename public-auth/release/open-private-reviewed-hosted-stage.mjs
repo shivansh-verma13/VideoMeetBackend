@@ -12,6 +12,7 @@ import {createRetainedDraftComposer} from "../meeting-ai/retained-draft-composer
 import {openPrivateReviewedAuth} from "./private-reviewed-auth.mjs";
 import {openPrivateReviewedAssets} from "./private-reviewed-assets.mjs";
 import {openPrivateReviewedBaton} from "./private-reviewed-baton.mjs";
+import {createPrivateReviewedMediaWindow} from "./private-reviewed-media-window.mjs";
 import {createPrivateStageSignal} from "./private-stage-signal.mjs";
 import {createPrivateReviewedRenderIngress} from "./private-render-reviewed-ingress.mjs";
 import {createConsentLedger} from "../meeting-ai/private-reviewed-consent-ledger.mjs";
@@ -49,7 +50,9 @@ export async function openPrivateReviewedHostedStage({env,evidence,assetConfig,c
       const user=await auth.sessionUser(req);
       return ingress.active() && accountIds.has(user?.id) ? user : null;
     };
-    const privateRelay=relay??openPrivateReviewedBaton({env,accounts:auth.accounts,approvedFreeUsage,endsAt:ingress.endsAt,now});
+    const privateRelay=relay??openPrivateReviewedBaton({env,accounts:auth.accounts,approvedFreeUsage,
+      endsAt:ingress.endsAt,now,
+      reserveMediaWindow:createPrivateReviewedMediaWindow({collection,endsAt:ingress.endsAt,now})});
     if(!privateRelay)throw Error("Private reviewed relay not enabled");
     signaling=createPrivateStageSignal({env,accounts:auth.accounts,sessionUser,deadline:ingress.endsAt,now,
       project:privateRelay.project,verifyPrivateRelay:privateRelay.verifyPrivateRelay,issueRelay:privateRelay.issueRelay,

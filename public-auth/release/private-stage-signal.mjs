@@ -14,7 +14,7 @@ const urls=Object.freeze([
 const id=value=>typeof value==="string"&&/^[a-zA-Z0-9_-]{1,128}$/.test(value);
 const digest=value=>createHash("sha256").update(value).digest("hex");
 const ticketShape=value=>typeof value==="string"&&/^[a-zA-Z0-9_-]{43}$/.test(value);
-const ttl=10_000, maxRelayMs=5*60_000, minRelayMs=30_000, maxReviewMs=10*60_000;
+const ttl=10_000, maxRelayMs=5*60_000, minRelayMs=30_000, maxReviewMs=15*60_000;
 const absent=(status,code)=>({status,code});
 const unavailable=()=>absent(503,"relay_unavailable");
 
