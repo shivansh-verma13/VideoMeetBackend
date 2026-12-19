@@ -51,12 +51,19 @@ export function openPrivateAiReview(env,{uiDir=resolve("ui"),atlasAdapter}={}){
 if(process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
  try{
   verifyPrivateAiReviewEnv(process.env);
+  if(process.env.VIDEOMEET_REVIEWED_INGRESS_DIAGNOSTIC==="1"){
+   const {openPrivateReviewedDiagnosticStage}=await import("./open-private-reviewed-diagnostic-stage.mjs");
+   const runtime=openPrivateReviewedDiagnosticStage({env:process.env,expectedCommit:process.env.VIDEOMEET_REVIEWED_INGRESS_EXPECTED_COMMIT});
+   runtime.server.listen(Number(process.env.PORT||10000),"0.0.0.0",()=>console.log("Private read-only ingress diagnostic is listening."));
+   for(const signal of ["SIGTERM","SIGINT"])process.once(signal,()=>void runtime.close().catch(()=>{process.exitCode=1;}));
+  }else{
   let atlasAdapter;
   try {atlasAdapter=await openPinnedFixtureAdapter(process.env);}
   catch {console.warn("Private Meeting AI: pinned Atlas fixture not ready.");}
   const runtime=openPrivateAiReview(process.env,{atlasAdapter});
   runtime.server.listen(Number(process.env.PORT||5000),"0.0.0.0",()=>console.log("Private fictional Meeting AI staging listener ready."));
   for(const signal of ["SIGTERM","SIGINT"])process.once(signal,()=>runtime.close());
+  }
  }catch{
   console.error("Private Meeting AI staging startup failed; check isolated hostname, accounts, and built UI.");
   process.exitCode=1;
