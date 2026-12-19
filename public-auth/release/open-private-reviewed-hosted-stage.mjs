@@ -110,9 +110,10 @@ export async function openPrivateReviewedHostedStage({env,evidence,assetConfig,c
 
     const deny=res=>res.status(404).json({available:false});
     const parse=express.json({limit:"8kb",strict:true});
-    app.use((_req,res,next)=>{
-      res.set({"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer",
-        "Content-Security-Policy":"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' wss://videomeet-ai-staging.onrender.com; frame-ancestors 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; worker-src 'self'; form-action 'self'; base-uri 'none'"});
+    app.use((req,res,next)=>{
+      const notesForm=Boolean(sender)&&req.method==="GET"&&req.path==="/screening/my-workspace";
+      res.set({"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":notesForm?"strict-origin":"no-referrer",
+        "Content-Security-Policy":"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' wss://videomeet-ai-staging.onrender.com; frame-ancestors 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; worker-src 'self'; form-action 'self'"+(notesForm?" https://videomeet-notes-rehearsal.onrender.com":"")+"; base-uri 'none'"});
       return next();
     });
     app.get("/healthz",(_req,res)=>res.json({ok:true}));
