@@ -78,7 +78,9 @@ if(process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).
    startupStep="diagnostic-module";
    const {openPrivateReviewedDiagnosticStage}=await import("./open-private-reviewed-diagnostic-stage.mjs");
    startupStep="diagnostic-fixture";
-   const runtime=openPrivateReviewedDiagnosticStage({env:process.env,expectedCommit:process.env.VIDEOMEET_REVIEWED_INGRESS_EXPECTED_COMMIT});
+   const packageDir=resolve(".private-reviewed-assets");
+   const runtime=await openPrivateReviewedDiagnosticStage({env:process.env,expectedCommit:process.env.VIDEOMEET_REVIEWED_INGRESS_EXPECTED_COMMIT,
+     probeConfig:{directory:join(packageDir,"files"),manifestPath:join(packageDir,"manifest.json"),manifestSha256:"765a1ffe704348034c974509a7b24fe88f02256207b64c60f0193a642c352060",modelWire:join(packageDir,"model-wire")}});
    startupStep="diagnostic-listener";
    runtime.server.listen(Number(process.env.PORT||10000),"0.0.0.0",()=>console.log("Private read-only ingress diagnostic is listening."));
    for(const signal of ["SIGTERM","SIGINT"])process.once(signal,()=>void runtime.close().catch(()=>{process.exitCode=1;}));
