@@ -17,6 +17,19 @@ const unavailable = (stage, message) => {
  return error;
 };
 export const privateAtlasStartupStage = error => startupFailures.get(error) ?? "unknown";
+function atlasFailureKind(error,fallback){
+ // Only use provider details to pick a constant label. Never log or attach them.
+ for(let cause=error, depth=0; cause && depth<3; cause=cause.cause,depth++){
+  const message=typeof cause.message==="string" ? cause.message.slice(0,512) : "";
+  if(cause.code===18 || (cause.code===8000 && /bad auth|authentication failed/i.test(message)))return "authentication";
+  if(cause.code===13 || (cause.code===8000 && /not authorized|unauthorized/i.test(message)))return "read_permission";
+  if(cause.name==="MongoServerSelectionError")return "server_selection";
+  if(cause.name==="MongoNetworkTimeoutError" || cause.name==="MongoOperationTimeoutError" || cause.code===50)return "timeout";
+  if(cause.name==="MongoNetworkError")return "transport";
+ }
+ return fallback;
+}
+
 
 const text={
  sail:"The fictional observatory deferred the moon sail launch until Thursday.",
@@ -61,9 +74,7 @@ export async function createPinnedFixtureAdapter({collection,manifest}){
  let docs;
  try { docs=await collection.find({_id:{$in:expectedIds}},{projection,maxTimeMS:2500}).limit(3).toArray(); }
  catch (error) {
-  const stage = error?.code===18 ? "authentication" : error?.code===13 ? "read_permission" :
-    error?.name==="MongoServerSelectionError" ? "server_selection" : "fixture_read";
-  throw unavailable(stage,"Atlas fictional fixture could not be read");
+  throw unavailable(atlasFailureKind(error,"fixture_read"),"Atlas fictional fixture could not be read");
  }
  if(docs.length!==3||!manifest.documents.every(w=>{
    const row=docs.find(d=>d._id===w._id);
@@ -110,9 +121,15 @@ export async function openPinnedFixtureAdapter(env,{read=readFile,Client=MongoCl
  try { manifest=readPinnedManifest(await read(new URL("./private-atlas-fixtures.json",import.meta.url)),
    env.VIDEOMEET_AI_ATLAS_FIXTURE_SHA256); }
  catch { throw unavailable("manifest","Invalid pinned Atlas fixture manifest"); }
- try { client=new Client(uri,{serverSelectionTimeoutMS:3500,connectTimeoutMS:3000,socketTimeoutMS:3500,maxPoolSize:2}); }
+ // The hosted process is cold: keep startup bounded, but do not burn the
+ // tiny three-document operation budget on DNS, TLS, and authentication.
+ try { client=new Client(uri,{serverSelectionTimeoutMS:8000,connectTimeoutMS:6000,socketTimeoutMS:3500,maxPoolSize:2}); }
  catch { throw unavailable("client_configuration","Invalid Atlas fixture client configuration"); }
  try {
+  // Explicitly establish the existing authenticated TLS connection without
+  // running a broader admin command or adding permissions.
+  try { await client.connect(); }
+  catch(error){throw unavailable(atlasFailureKind(error,"connection"),"Atlas connection could not be established");}
   const adapter=await createPinnedFixtureAdapter({collection:client.db(DB).collection(TABLE),manifest});
   return {...adapter,close:()=>client.close()};
  } catch(e) {try { await client.close(); } catch {} throw e;}

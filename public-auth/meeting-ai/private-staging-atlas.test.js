@@ -70,6 +70,8 @@ test("startup diagnostics separate read, network, authorization, and vector fail
   {throwRead:{name:"MongoServerSelectionError"}, stage:"server_selection"},
   {throwRead:{code:18}, stage:"authentication"},
   {throwRead:{code:13}, stage:"read_permission"},
+  {throwRead:{name:"MongoNetworkTimeoutError"}, stage:"timeout"},
+  {throwRead:{name:"MongoNetworkError"}, stage:"transport"},
   {throwRead:{}, stage:"fixture_read"},
   {rows:[], stage:"fixture_mismatch"},
   {throwVector:true, stage:"vector_query"},
@@ -105,4 +107,52 @@ test("configuration diagnostics fail before a network client can start",async()=
   "mongodb+srv://" + ["fictional","fixture"].join(":") + "@example.mongodb.net/videomeet_ai_staging",
   VIDEOMEET_AI_ATLAS_FIXTURE_SHA256:pin},{read:async()=>bytes,Client:noClient}),
  e=>privateAtlasStartupStage(e)==="manifest");
+});
+
+test("connection failures never issue a fixture command, and Atlas bad-auth details stay private",async()=>{
+ const bytes=Buffer.from(JSON.stringify(example));
+ const env={
+  VIDEOMEET_AI_ATLAS_READONLY_URI: "mongodb+srv://" + ["fictional","fixture"].join(":") + "@example.mongodb.net/videomeet_ai_staging",
+  VIDEOMEET_AI_ATLAS_FIXTURE_SHA256: createHash("sha256").update(bytes).digest("hex")
+ };
+ const events=[];
+ class FailingClient {
+  constructor(_uri,options){assert.equal(options.serverSelectionTimeoutMS,8000);events.push("new");}
+  async connect(){events.push("connect");throw Object.assign(Error("bad auth: authentication failed (synthetic private detail)"),{code:8000});}
+  db(){assert.fail("must not read before connection succeeds");}
+  async close(){events.push("close");}
+ }
+ await assert.rejects(openPinnedFixtureAdapter(env,{Client:FailingClient,read:async()=>bytes}),e=>{
+  assert.equal(privateAtlasStartupStage(e),"authentication");
+  assert.doesNotMatch(String(e),/synthetic private detail/);
+  return true;
+ });
+ assert.deepEqual(events,["new","connect","close"]);
+});
+
+test("one authenticated connection is established before the same pinned read and vector check",async()=>{
+ const bytes=Buffer.from(JSON.stringify(example));
+ const env={
+  VIDEOMEET_AI_ATLAS_READONLY_URI: "mongodb+srv://" + ["fictional","fixture"].join(":") + "@example.mongodb.net/videomeet_ai_staging",
+  VIDEOMEET_AI_ATLAS_FIXTURE_SHA256: createHash("sha256").update(bytes).digest("hex")
+ };
+ const order=[];
+ class WorkingClient {
+  async connect(){order.push("connect");}
+  db(name){
+   assert.equal(name,"videomeet_ai_staging");
+   return { collection(name){
+    assert.equal(name,"transcript_vectors");
+    return {
+     find(){order.push("find");return{limit(){return this;},async toArray(){return example.documents;}};},
+     aggregate(){order.push("vector");return{async toArray(){return [{...example.documents[0],score:.9}];}};}
+    };
+   }};
+  }
+  async close(){order.push("close");}
+ }
+ const a=await openPinnedFixtureAdapter(env,{Client:WorkingClient,read:async()=>bytes});
+ assert.equal(a.isReady(),true);
+ await a.close();
+ assert.deepEqual(order,["connect","find","vector","close"]);
 });
