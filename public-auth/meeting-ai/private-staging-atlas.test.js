@@ -1,7 +1,7 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
-import {readPinnedManifest,createPinnedFixtureAdapter,openPinnedFixtureAdapter,validatePreviewAtlasUri,STAGING_VECTOR_QUESTION} from "./private-staging-atlas.js";
+import {readPinnedManifest,createPinnedFixtureAdapter,openPinnedFixtureAdapter,privateAtlasStartupStage,validatePreviewAtlasUri,STAGING_VECTOR_QUESTION} from "./private-staging-atlas.js";
 const v=[1,...Array(383).fill(0)];
 const model="minilm_l6_b93c588d2682bc2c3ced0fae8a50f3f48004185a";
 const example={
@@ -63,4 +63,46 @@ test("a pinned quantized vector passes norm validation without accepting a diffe
  const collection={find(){return{limit(){return this;},async toArray(){return regenerated;}};},
   aggregate(){throw Error("must fail before probing");}};
  await assert.rejects(createPinnedFixtureAdapter({collection,manifest}),/fixture check failed/);
+});
+
+test("startup diagnostics separate read, network, authorization, and vector failures without logging driver text",async()=>{
+ const cases=[
+  {throwRead:{name:"MongoServerSelectionError"}, stage:"server_selection"},
+  {throwRead:{code:18}, stage:"authentication"},
+  {throwRead:{code:13}, stage:"read_permission"},
+  {throwRead:{}, stage:"fixture_read"},
+  {rows:[], stage:"fixture_mismatch"},
+  {throwVector:true, stage:"vector_query"},
+  {results:[], stage:"vector_result"}
+ ];
+ for(const c of cases){
+  const syntheticMarker="never-forward-driver-detail";
+  const collection={
+   find(){return{limit(){return this;},async toArray(){
+    if(c.throwRead)throw Object.assign(Error(syntheticMarker),c.throwRead);
+    return c.rows??example.documents;
+   }};},
+   aggregate(){return{async toArray(){if(c.throwVector)throw Error(syntheticMarker);return c.results;}};}
+  };
+  await assert.rejects(createPinnedFixtureAdapter({collection,manifest:example}),error=>{
+   assert.equal(privateAtlasStartupStage(error),c.stage);
+   assert.doesNotMatch(String(error),/never-forward-driver-detail/);
+   assert.equal(error.cause,undefined);
+   return true;
+  });
+ }
+ assert.equal(privateAtlasStartupStage({stage:"not-allowlisted"}),"unknown");
+});
+
+test("configuration diagnostics fail before a network client can start",async()=>{
+ const noClient=()=>assert.fail("no Atlas client may be created");
+ const pin="c".repeat(64);
+ await assert.rejects(openPinnedFixtureAdapter({VIDEOMEET_AI_ATLAS_READONLY_URI:"not-a-uri",
+  VIDEOMEET_AI_ATLAS_FIXTURE_SHA256:pin},{Client:noClient}),e=>privateAtlasStartupStage(e)==="uri_configuration");
+ // Fictional dummy URI is built at test runtime and never opened.
+ const bytes=Buffer.from(JSON.stringify(example));
+ await assert.rejects(openPinnedFixtureAdapter({VIDEOMEET_AI_ATLAS_READONLY_URI:
+  "mongodb+srv://" + ["fictional","fixture"].join(":") + "@example.mongodb.net/videomeet_ai_staging",
+  VIDEOMEET_AI_ATLAS_FIXTURE_SHA256:pin},{read:async()=>bytes,Client:noClient}),
+ e=>privateAtlasStartupStage(e)==="manifest");
 });

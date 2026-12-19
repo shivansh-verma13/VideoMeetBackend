@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { createVideoMeetServer, readVideoMeetConfig } from "../server.js";
 import { openAuthStore } from "../auth-store.js";
 import { PRIVATE_AI_ORIGIN, createHostedAiPermit } from "../meeting-ai/private-staging-policy.js";
-import {openPinnedFixtureAdapter,stagingVectorRecord} from "../meeting-ai/private-staging-atlas.js";
+import {openPinnedFixtureAdapter,privateAtlasStartupStage,stagingVectorRecord} from "../meeting-ai/private-staging-atlas.js";
 const hostUser="fictional-ai-host", guestUser="fictional-ai-guest";
 const secureHash=/^[a-f0-9]{32}:[a-f0-9]{128}$/;
 const invalid=()=>Error("Invalid isolated fictional Meeting AI staging configuration");
@@ -52,8 +52,13 @@ if(process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).
  try{
   verifyPrivateAiReviewEnv(process.env);
   let atlasAdapter;
-  try {atlasAdapter=await openPinnedFixtureAdapter(process.env);}
-  catch {console.warn("Private Meeting AI: pinned Atlas fixture not ready.");}
+  try {
+   atlasAdapter=await openPinnedFixtureAdapter(process.env);
+   console.info(atlasAdapter ? "Private Meeting AI: pinned Atlas fixture ready." :
+     "Private Meeting AI: pinned Atlas fixture not configured.");
+  } catch(e) {
+   console.warn("Private Meeting AI: pinned Atlas fixture not ready (%s).",privateAtlasStartupStage(e));
+  }
   const runtime=openPrivateAiReview(process.env,{atlasAdapter});
   runtime.server.listen(Number(process.env.PORT||5000),"0.0.0.0",()=>console.log("Private fictional Meeting AI staging listener ready."));
   for(const signal of ["SIGTERM","SIGINT"])process.once(signal,()=>runtime.close());

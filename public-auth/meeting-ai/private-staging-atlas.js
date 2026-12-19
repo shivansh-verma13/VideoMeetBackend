@@ -9,6 +9,15 @@ const FIXTURE_A={tenantId:"atlas_fixture_tenant_a",accountId:"atlas_fixture_acco
 const FIXTURE_MEETING="atlas_fixture_meeting_a";
 export const STAGING_VECTOR_QUESTION="What day did the team move the moon sail launch to?";
 const fixtureRows=[["a","sail"],["a","budget"],["b","decoy"]];
+// Never attach driver errors (which can include a connection URI or query).
+const startupFailures = new WeakMap();
+const unavailable = (stage, message) => {
+ const error = Error(message);
+ startupFailures.set(error, stage);
+ return error;
+};
+export const privateAtlasStartupStage = error => startupFailures.get(error) ?? "unknown";
+
 const text={
  sail:"The fictional observatory deferred the moon sail launch until Thursday.",
  budget:"Mina approved the fictional microscope equipment budget."
@@ -49,12 +58,18 @@ export function validatePreviewAtlasUri(raw){
 
 export async function createPinnedFixtureAdapter({collection,manifest}){
  const projection=Object.fromEntries(Object.keys(manifest.documents[0]).map(k=>[k,1]));
- const docs=await collection.find({_id:{$in:expectedIds}},{projection,maxTimeMS:2500}).limit(3).toArray();
+ let docs;
+ try { docs=await collection.find({_id:{$in:expectedIds}},{projection,maxTimeMS:2500}).limit(3).toArray(); }
+ catch (error) {
+  const stage = error?.code===18 ? "authentication" : error?.code===13 ? "read_permission" :
+    error?.name==="MongoServerSelectionError" ? "server_selection" : "fixture_read";
+  throw unavailable(stage,"Atlas fictional fixture could not be read");
+ }
  if(docs.length!==3||!manifest.documents.every(w=>{
    const row=docs.find(d=>d._id===w._id);
    return checkRow(row,w.tenantId.at(-1),w.segmentId.slice("atlas_fixture_".length))&&
      row.embedding.every((x,i)=>Math.abs(x-w.embedding[i])<=1e-9);
- }))throw Error("Atlas fixture check failed");
+ }))throw unavailable("fixture_mismatch","Atlas fixture check failed");
  const atlas=createAtlasTranscriptCandidates({
   collection,dimensions:SIZE,modelVersion:MODEL,
   maySearch:async(p,m)=>p.tenantId===FIXTURE_A.tenantId&&p.accountId===FIXTURE_A.accountId&&m===FIXTURE_MEETING,
@@ -62,8 +77,10 @@ export async function createPinnedFixtureAdapter({collection,manifest}){
     r.generation==="atlas_fixture_gen_a"&&r.revision===0&&["atlas_fixture_sail","atlas_fixture_budget"].includes(r.segmentId)
       ?{segmentId:r.segmentId}:null
  });
- const probe=await atlas(FIXTURE_A,{meetingIds:[FIXTURE_MEETING],vector:manifest.queryVector});
- if(probe[0]?.ref.segmentId!=="atlas_fixture_sail")throw Error("Atlas staged vector check unavailable");
+ let probe;
+ try { probe=await atlas(FIXTURE_A,{meetingIds:[FIXTURE_MEETING],vector:manifest.queryVector}); }
+ catch { throw unavailable("vector_query","Atlas staged vector check unavailable"); }
+ if(probe[0]?.ref.segmentId!=="atlas_fixture_sail")throw unavailable("vector_result","Atlas staged vector check unavailable");
  return {
    isReady:()=>true,
    embedLocal:async question=>{
@@ -87,12 +104,16 @@ export async function createPinnedFixtureAdapter({collection,manifest}){
 export async function openPinnedFixtureAdapter(env,{read=readFile,Client=MongoClient}={}){
  const raw=env.VIDEOMEET_AI_ATLAS_READONLY_URI;
  if(!raw||!env.VIDEOMEET_AI_ATLAS_FIXTURE_SHA256)return null;
- const uri=validatePreviewAtlasUri(raw);
- const manifest=readPinnedManifest(await read(new URL("./private-atlas-fixtures.json",import.meta.url)),
-   env.VIDEOMEET_AI_ATLAS_FIXTURE_SHA256);
- const client=new Client(uri,{serverSelectionTimeoutMS:3500,connectTimeoutMS:3000,socketTimeoutMS:3500,maxPoolSize:2});
+ let uri,manifest,client;
+ try { uri=validatePreviewAtlasUri(raw); }
+ catch { throw unavailable("uri_configuration","Invalid Atlas fixture connection configuration"); }
+ try { manifest=readPinnedManifest(await read(new URL("./private-atlas-fixtures.json",import.meta.url)),
+   env.VIDEOMEET_AI_ATLAS_FIXTURE_SHA256); }
+ catch { throw unavailable("manifest","Invalid pinned Atlas fixture manifest"); }
+ try { client=new Client(uri,{serverSelectionTimeoutMS:3500,connectTimeoutMS:3000,socketTimeoutMS:3500,maxPoolSize:2}); }
+ catch { throw unavailable("client_configuration","Invalid Atlas fixture client configuration"); }
  try {
   const adapter=await createPinnedFixtureAdapter({collection:client.db(DB).collection(TABLE),manifest});
   return {...adapter,close:()=>client.close()};
- } catch(e) {await client.close();throw e;}
+ } catch(e) {try { await client.close(); } catch {} throw e;}
 }
