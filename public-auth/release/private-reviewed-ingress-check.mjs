@@ -15,6 +15,8 @@ function single(req,wanted){
   return values.length===1 ? values[0] : false;
 }
 
+function fail(code) { throw Object.assign(Error("Invalid isolated ingress test"),{code}); }
+
 export function createPrivateReviewedIngressCheck({env, expectedCommit, sessionUser, fictionalAccounts,now=Date.now}={}) {
   if(env?.VIDEOMEET_REVIEWED_INGRESS_DIAGNOSTIC!=="1")return null;
   const config=()=>env.RENDER==="true" && env.RENDER_SERVICE_ID===serviceId &&
@@ -23,9 +25,10 @@ export function createPrivateReviewedIngressCheck({env, expectedCommit, sessionU
     !Object.keys(env).some(name=>forbidden.test(name)&&env[name]);
   const expiry=Number(env.VIDEOMEET_REVIEWED_INGRESS_CHECK_EXPIRES_MS);
   const start=now();
-  if (!config() || !Number.isSafeInteger(expiry) || start>=expiry || expiry-start>600000 ||
-      typeof sessionUser!=="function" || !Array.isArray(fictionalAccounts) || fictionalAccounts.length!==2)
-    throw Error("Invalid isolated ingress test");
+  if (!config())fail("VM_INGRESS_TARGET");
+  if (!Number.isSafeInteger(expiry) || start>=expiry || expiry-start>600000)fail("VM_INGRESS_WINDOW");
+  if (typeof sessionUser!=="function" || !Array.isArray(fictionalAccounts) || fictionalAccounts.length!==2)
+    fail("VM_INGRESS_AUTH");
   const actors=new Map();
   for(const row of fictionalAccounts) {
     if (typeof row?.id!=="string" || !row.id || !allowNames.has(row.username) || actors.has(row.id) ||

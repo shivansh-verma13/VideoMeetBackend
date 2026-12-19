@@ -11,12 +11,16 @@ const hostUser="fictional-ai-host", guestUser="fictional-ai-guest";
 const secureHash=/^[a-f0-9]{32}:[a-f0-9]{128}$/;
 const invalid=()=>Error("Invalid isolated fictional Meeting AI staging configuration");
 
-export function verifyPrivateAiReviewEnv(env){
+function verifyPrivateStageBoundary(env){
  if(env.VIDEOMEET_AI_PRIVATE_STAGING!=="true"||env.VIDEOMEET_AI_PRIVATE_STAGING_ORIGIN!==PRIVATE_AI_ORIGIN||
    (env.RENDER_EXTERNAL_URL!==undefined&&env.RENDER_EXTERNAL_URL!==PRIVATE_AI_ORIGIN))throw invalid();
  for(const key of Object.keys(env))if(env[key]&&(key.startsWith("VIDEOMEET_PUBLIC_")||key.startsWith("VIDEOMEET_STAGING_")||
   key.startsWith("VIDEOMEET_NETLIFY_")||key.startsWith("VIDEOMEET_AUTH_")||key.startsWith("VIDEOMEET_BETA_")||
   key.includes("TURN_")||key==="VIDEOMEET_INVITE_BETA"))throw invalid();
+}
+
+export function verifyPrivateAiReviewEnv(env){
+ verifyPrivateStageBoundary(env);
  const hashes=[env.VIDEOMEET_AI_PRIVATE_HOST_SCRYPT,env.VIDEOMEET_AI_PRIVATE_GUEST_SCRYPT];
  if(hashes.some(x=>!secureHash.test(x??""))||hashes[0]===hashes[1])throw invalid();
  return hashes;
@@ -49,11 +53,16 @@ export function openPrivateAiReview(env,{uiDir=resolve("ui"),atlasAdapter}={}){
 }
 
 if(process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
+ let startupStep="isolated-baseline";
  try{
-  verifyPrivateAiReviewEnv(process.env);
   if(process.env.VIDEOMEET_REVIEWED_INGRESS_DIAGNOSTIC==="1"){
+   startupStep="staging-boundary";
+   verifyPrivateStageBoundary(process.env);
+   startupStep="diagnostic-module";
    const {openPrivateReviewedDiagnosticStage}=await import("./open-private-reviewed-diagnostic-stage.mjs");
+   startupStep="diagnostic-fixture";
    const runtime=openPrivateReviewedDiagnosticStage({env:process.env,expectedCommit:process.env.VIDEOMEET_REVIEWED_INGRESS_EXPECTED_COMMIT});
+   startupStep="diagnostic-listener";
    runtime.server.listen(Number(process.env.PORT||10000),"0.0.0.0",()=>console.log("Private read-only ingress diagnostic is listening."));
    for(const signal of ["SIGTERM","SIGINT"])process.once(signal,()=>void runtime.close().catch(()=>{process.exitCode=1;}));
   }else{
@@ -64,8 +73,10 @@ if(process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).
   runtime.server.listen(Number(process.env.PORT||5000),"0.0.0.0",()=>console.log("Private fictional Meeting AI staging listener ready."));
   for(const signal of ["SIGTERM","SIGINT"])process.once(signal,()=>runtime.close());
   }
- }catch{
-  console.error("Private Meeting AI staging startup failed; check isolated hostname, accounts, and built UI.");
+ }catch(error){
+  const code=error?.code;
+  const failure=["VM_INGRESS_FIXTURE", "VM_INGRESS_TARGET", "VM_INGRESS_WINDOW", "VM_INGRESS_AUTH"].includes(code) ? code : "unspecified";
+  console.error("Private Meeting AI staging startup failed ("+startupStep+"/"+failure+").");
   process.exitCode=1;
  }
 }

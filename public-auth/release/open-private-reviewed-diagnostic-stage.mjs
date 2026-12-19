@@ -49,13 +49,15 @@ export function openPrivateReviewedDiagnosticStage({env,expectedCommit,now=Date.
   if((env.VIDEOMEET_REVIEWED_INGRESS_EXPECTED_COMMIT!==undefined && env.VIDEOMEET_REVIEWED_INGRESS_EXPECTED_COMMIT!==expectedCommit) ||
      !env[hostVerifier] || !env[guestVerifier] ||
      Object.keys(env).some(name=>name.startsWith("VIDEOMEET_REVIEWED_INGRESS_")&&!allowed.has(name)))
-    throw Error("Missing or invalid temporary ingress test parameters");
+    throw Object.assign(Error("Missing or invalid temporary ingress test parameters"),{code:"VM_INGRESS_FIXTURE"});
   const stale=[env.VIDEOMEET_AI_PRIVATE_HOST_SCRYPT,env.VIDEOMEET_AI_PRIVATE_GUEST_SCRYPT].filter(Boolean);
   if(stale.includes(env[hostVerifier]) || stale.includes(env[guestVerifier]))
-    throw Error("Invalid temporary ingress test accounts");
-  const auth=openPrivateReviewedAuth({env:{...env,
+    throw Object.assign(Error("Invalid temporary ingress test accounts"),{code:"VM_INGRESS_FIXTURE"});
+  let auth;
+  try { auth=openPrivateReviewedAuth({env:{...env,
     VIDEOMEET_AI_PRIVATE_HOST_SCRYPT:env[hostVerifier],
     VIDEOMEET_AI_PRIVATE_GUEST_SCRYPT:env[guestVerifier]},now});
+  } catch {throw Object.assign(Error("Invalid isolated reviewed accounts"),{code:"VM_INGRESS_AUTH"});}
   try {
     const check=createPrivateReviewedIngressCheck({env,expectedCommit,sessionUser:auth.sessionUser,
       fictionalAccounts:auth.accounts,now});
