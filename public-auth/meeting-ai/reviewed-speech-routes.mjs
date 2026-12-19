@@ -77,7 +77,14 @@ export function createReviewedSpeechRoutes({admission,sessionUser,ledger,verifie
         if (!own(req.body,[])) return invalid(res);
         const live=await verifiedCallConsent.fictionalControl({accountId:user.id});
         const refs=live && {callId:live.callId,roomId:live.roomId,epoch:live.epoch};
-        const retained=await verifiedCallConsent.withLatestFictionalRecap(user.id,(_actor,{roomId,epoch,revision})=>({roomId,epoch,revision}));
+        // History is optional while authority for an active call is not.
+        // Do not put a separate retained-record read on the live control path.
+        let retained=null;
+        if (!live) {
+          try { retained=await verifiedCallConsent.withLatestFictionalRecap(user.id,
+            (_actor,{roomId,epoch,revision})=>({roomId,epoch,revision})); }
+          catch { /* fail closed for history only */ }
+        }
         const allowed=refs && await admission.canChangeOwnConsent(req,user,refs);
         const caption=allowed ? {...refs,granted:live.granted===true,consented:live.consented===true,
           askedByOther:live.askedByOther===true} : null;
