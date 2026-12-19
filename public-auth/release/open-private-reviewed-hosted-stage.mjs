@@ -11,16 +11,16 @@ import {mountRetainedNotesReview} from "../meeting-ai/retained-notes-review.js";
 import {createRetainedDraftComposer} from "../meeting-ai/retained-draft-composer.mjs";
 import {openPrivateReviewedAuth} from "./private-reviewed-auth.mjs";
 import {openPrivateReviewedAssets} from "./private-reviewed-assets.mjs";
+import {openPrivateCaptionTransfer,sendPrivateCaptionAsset} from "./private-caption-transfer.mjs";
 import {openPrivateReviewedBaton} from "./private-reviewed-baton.mjs";
-import {createPrivateReviewedMediaWindow} from "./private-reviewed-media-window.mjs";
 import {createPrivateStageSignal} from "./private-stage-signal.mjs";
 import {createPrivateReviewedRenderIngress} from "./private-render-reviewed-ingress.mjs";
-import {createConsentLedger} from "../meeting-ai/private-reviewed-consent-ledger.mjs";
-import {createVerifiedCallConsent} from "../meeting-ai/private-reviewed-call-consent.mjs";
+import {createConsentLedger} from "../meeting-ai/consent-ledger.mjs";
+import {createVerifiedCallConsent} from "../meeting-ai/verified-call-consent.mjs";
 import {createHostedCaptionAdmission} from "../meeting-ai/hosted-caption-admission.mjs";
 import {createReviewedSpeechRoutes} from "../meeting-ai/reviewed-speech-routes.mjs";
 import {scopeReviewedMongo} from "../meeting-ai/scoped-reviewed-mongo.mjs";
-import {registerCallSignaling} from "../private-reviewed-signaling.js";
+import {registerCallSignaling} from "../signaling.js";
 
 const tenantId="private-reviewed-video-fixture";
 const exactRoutes=Object.freeze({consent:"consent","caption-feed":"feed","caption-lease":"lease",
@@ -36,6 +36,7 @@ export async function openPrivateReviewedHostedStage({env,evidence,assetConfig,c
   if(!ingress.active() || env.VIDEOMEET_AI_HOSTED_CAPTIONS!=="true" ||
       !ledgerFns.every(name=>typeof collection?.[name]==="function"))throw Error("Reviewed private stage dependencies missing");
   const assets=await openPrivateReviewedAssets(assetConfig);
+  const wire=assetConfig?.modelWire ? await openPrivateCaptionTransfer({sidecarRoot:assetConfig.modelWire,entries:assets.entries()}) : null;
   if (assets.fingerprint!==ingress.assetManifestSha256||!ingress.active())throw Error("Reviewed private stage expired");
   const auth=openPrivateReviewedAuth({env,now});
   let signaling,io,expiry,approvalDir,closeApproval,sender;
@@ -50,9 +51,7 @@ export async function openPrivateReviewedHostedStage({env,evidence,assetConfig,c
       const user=await auth.sessionUser(req);
       return ingress.active() && accountIds.has(user?.id) ? user : null;
     };
-    const privateRelay=relay??openPrivateReviewedBaton({env,accounts:auth.accounts,approvedFreeUsage,
-      endsAt:ingress.endsAt,now,
-      reserveMediaWindow:createPrivateReviewedMediaWindow({collection,endsAt:ingress.endsAt,now})});
+    const privateRelay=relay??openPrivateReviewedBaton({env,accounts:auth.accounts,approvedFreeUsage,endsAt:ingress.endsAt,now});
     if(!privateRelay)throw Error("Private reviewed relay not enabled");
     signaling=createPrivateStageSignal({env,accounts:auth.accounts,sessionUser,deadline:ingress.endsAt,now,
       project:privateRelay.project,verifyPrivateRelay:privateRelay.verifyPrivateRelay,issueRelay:privateRelay.issueRelay,
@@ -155,7 +154,7 @@ export async function openPrivateReviewedHostedStage({env,evidence,assetConfig,c
           if (req.path!=="/screening/sign-in" && !req.path.startsWith("/__private-react-review/assets/") &&
               !await sessionUser(req))return deny(res);
           if(!ingress.browserAsset(req))return deny(res);
-          return res.set("Content-Type",selected.type).sendFile(selected.full,{cacheControl:false,etag:false,lastModified:false});
+          return sendPrivateCaptionAsset(req,res,selected,wire);
         }catch{return deny(res);}
       });
     app.use((_req,res)=>deny(res));

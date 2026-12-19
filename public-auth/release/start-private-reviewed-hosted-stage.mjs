@@ -1,6 +1,7 @@
 // Explicit private opt-in path only, intended to be called from the existing
 // start-private-ai-review command. Importing does not start anything.
 import {once} from "node:events";
+import {dirname,isAbsolute,resolve} from "node:path";
 import {openPrivateReviewedAtlas} from "./private-reviewed-atlas.mjs";
 import {openPrivateReviewedHostedStage} from "./open-private-reviewed-hosted-stage.mjs";
 import {createPrivateReviewedRenderIngress} from "./private-render-reviewed-ingress.mjs";
@@ -23,6 +24,10 @@ export function readPrivateReviewedRelease(env={},now=Date.now) {
   const evidence=record("VIDEOMEET_PRIVATE_REVIEWED_EDGE_RECEIPT");
   const assetConfig={directory:env.VIDEOMEET_PRIVATE_REVIEWED_ASSET_ROOT,manifestPath:env.VIDEOMEET_PRIVATE_REVIEWED_ASSET_MANIFEST,
     manifestSha256:env.VIDEOMEET_PRIVATE_REVIEWED_ASSET_SHA256};
+  if(env.VIDEOMEET_PRIVATE_REVIEWED_GZIP_MODELS==="1"){
+    if(!assetConfig.directory||!isAbsolute(assetConfig.directory))throw Error("Missing isolated model sidecars");
+    assetConfig.modelWire=resolve(dirname(assetConfig.directory),"model-wire");
+  }
   const ingress=createPrivateReviewedRenderIngress({env,evidence,expectedAssetManifestSha256:assetConfig.manifestSha256,now});
   if(!ingress?.active())throw Error("Private review ingress evidence missing");
   return {port:Number(port),evidence,assetConfig,approvedAtlas:record("VIDEOMEET_PRIVATE_REVIEWED_ATLAS_RECEIPT"),

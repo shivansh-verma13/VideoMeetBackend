@@ -55,5 +55,5 @@ export async function openPrivateReviewedAssets({directory,manifestPath,manifest
     throw Error("Incomplete reviewed asset set");
   // Future mount must admit the fixture session, strict origin and deadline.
   // Caller must keep this deployment directory immutable after validation.
-  return Object.freeze({fingerprint:manifestSha256, count:files.size, size:total, lookup:key=>files.get(key)??null});
+  return Object.freeze({fingerprint:manifestSha256, count:files.size, size:total, lookup:key=>files.get(key)??null,entries:()=>files.entries()});
 }
