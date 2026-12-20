@@ -2,6 +2,7 @@
 // hosted transport; explicit observedIngress must be supplied by the launcher.
 import {createStagingSpeechHandlers} from "./staging-speech-handlers.mjs";
 import {createSpeechCitedAnswer} from "./speech-cited-answer.mjs";
+import {createRetainedMeetingSearch} from "./retained-meeting-search.mjs";
 import {createRetainedDraftComposer} from "./retained-draft-composer.mjs";
 
 const own=(body,keys)=>body && typeof body==="object" && !Array.isArray(body) &&
@@ -12,7 +13,7 @@ const invalid=res=>respond(res,400,{code:"invalid_input"});
 const peerScope=["callId","roomId","epoch"];
 
 export function createReviewedSpeechRoutes({admission,sessionUser,ledger,verifiedCallConsent,
-  observedIngress,reviewedOnly,notesAvailable=false,now=Date.now}={}) {
+  observedIngress,reviewedOnly,notesAvailable=false,retainedSearch,now=Date.now}={}) {
   if (!admission || typeof observedIngress!=="function")throw Error("No verified ingress policy");
   if (![sessionUser,verifiedCallConsent?.fictionalControl,verifiedCallConsent?.resolveFictionalBrowserScope,
     verifiedCallConsent?.readFictionalCaptionFeed,ledger?.appendSpeech,ledger?.readRevision]
@@ -47,6 +48,8 @@ export function createReviewedSpeechRoutes({admission,sessionUser,ledger,verifie
     });
   }
 
+  const historyAnswer=reviewedOnly && retainedSearch
+    ? createRetainedMeetingSearch(ledger,{hybrid:retainedSearch.hybrid}) : null;
   const retainedAnswer=reviewedOnly ? createSpeechCitedAnswer(ledger,{finalized:true}) : null;
   const retainedDraft=reviewedOnly ? createRetainedDraftComposer(ledger) : null;
   const revisionScope=["roomId","epoch","revision"];
@@ -105,8 +108,13 @@ export function createReviewedSpeechRoutes({admission,sessionUser,ledger,verifie
         const b=req.body, exact=own(b,[...revisionScope,"question"]) && validRevision(b);
         if ((!exact && !own(b,["question"])) || typeof b.question!=="string" || !b.question.trim() ||
             b.question.length>250) return invalid(res);
-        const result=await verifiedCallConsent.withLatestFictionalRecap(user.id,
-          (actor,refs)=>retainedAnswer(actor,refs,b.question),exact?b:null);
+        // Prep search can span authorized retained meetings. Recap links
+        // carrying an exact reference keep their existing single-meeting behavior.
+        const principal=!exact && historyAnswer ? await retainedSearch.principalFor(user) : null;
+        if (!exact && historyAnswer && (!principal || principal.accountId!==user.id)) return denied(res);
+        const result=principal ? await historyAnswer(principal,b.question) :
+          await verifiedCallConsent.withLatestFictionalRecap(user.id,
+            (actor,refs)=>retainedAnswer(actor,refs,b.question),exact?b:null);
         return result && admission.admit(req,user) ? respond(res,200,result) : denied(res);
       }),
       retainedDraft:endpoint(async(req,res,user)=>{
