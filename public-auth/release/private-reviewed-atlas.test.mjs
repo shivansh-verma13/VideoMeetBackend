@@ -3,7 +3,7 @@ import test from "node:test";
 import {openPrivateReviewedAtlas} from "./private-reviewed-atlas.mjs";
 function fixture(){
   const hostname="videomeet-ai-staging.onrender.com",origin="https://"+hostname,start=1800000000000,endsAt=start+90000;
-  let time=start;
+  let time=start,onFind=()=>{};
   const seen=[];
   const clusterHostname="example-staging.mongodb.net";
   const fixtureUri=new URL("mongodb+srv://"+clusterHostname+"/videomeet_ai_staging");
@@ -19,12 +19,13 @@ function fixture(){
     db(name){seen.push(name);return {collection:table=>{seen.push(table);return {
       listIndexes:()=>({toArray:async()=>[{name:"reviewed_speech_expiry_v1",key:{purgeAt:1},expireAfterSeconds:0}]}),
       findOne(filter){seen.push(filter);return null;},
+      find(filter,options){seen.push({filter,options});return {toArray:async()=>{onFind();return [{_id:"fixture"}];}};},
       insertOne(doc){seen.push(doc);return {};},
       replaceOne(filter,doc){seen.push(filter,doc);return {modifiedCount:1};},
     };}};}
     async close(){seen.push("closed");}
   }
-  return {env,approvedAtlas,endsAt,Client,now:()=>time,seen,expire:()=>{time=endsAt;}};
+  return {env,approvedAtlas,endsAt,Client,now:()=>time,seen,expire:()=>{time=endsAt;},duringFind:f=>{onFind=f;}};
 }
 test("isolated Atlas wrapper refuses production, broader permissions and absent TTL proof",async()=>{
   const f=fixture();
@@ -47,4 +48,22 @@ test("preserves trusted call cutoff in the same database write and hides rows af
   assert.equal(await opened.collection.findOne({}),null);
   await opened.close();
   assert.equal(f.seen.at(-1),"closed");
+});
+
+
+test("bounded retained discovery uses the same private storage expiry before and after reads",async()=>{
+ const f=fixture(), opened=await openPrivateReviewedAtlas(f);
+ const params={tenantId:"fictional",roster:"guest"};
+ assert.throws(()=>opened.collection.find(params,{limit:7}),/not ready/);
+ const projection={roomId:1};
+ assert.deepEqual(await opened.collection.find(params,{limit:6,projection}).toArray(),[{_id:"fixture"}]);
+ assert.deepEqual(f.seen.at(-1).filter.purgeAt,{$gt:new Date(f.now())});
+ assert.equal(f.seen.at(-1).options.limit,6);
+ assert.equal(f.seen.at(-1).options.maxTimeMS,1500);
+ f.duringFind(f.expire);
+ assert.deepEqual(await opened.collection.find(params,{limit:6,projection}).toArray(),[]);
+ const previous=f.seen.length;
+ assert.deepEqual(await opened.collection.find(params,{limit:6,projection}).toArray(),[]);
+ assert.equal(f.seen.length,previous);
+ await opened.close();
 });
