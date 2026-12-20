@@ -20,6 +20,7 @@ import {createConsentLedger} from "../meeting-ai/private-reviewed-consent-ledger
 import {createVerifiedCallConsent} from "../meeting-ai/private-reviewed-call-consent.mjs";
 import {createHostedCaptionAdmission} from "../meeting-ai/hosted-caption-admission.mjs";
 import {createReviewedSpeechRoutes} from "../meeting-ai/reviewed-speech-routes.mjs";
+import {privateReviewedDocumentHeaders,privateReviewedDocumentRoutes as appRoutes} from "./private-reviewed-document-headers.mjs";
 import {scopeReviewedMongo} from "../meeting-ai/scoped-reviewed-mongo.mjs";
 import {registerCallSignaling} from "../private-reviewed-signaling.js";
 
@@ -27,7 +28,6 @@ const tenantId="private-reviewed-video-fixture";
 const exactRoutes=Object.freeze({consent:"consent","caption-feed":"feed","caption-lease":"lease",
   "review-confirm":"confirm",answer:"answer",capability:"capability","recap-consent":"retain",
   "retained-draft":"retainedDraft","retained-answer":"retainedAnswer"});
-const appRoutes=new Set(["/screening/sign-in","/screening/live","/screening/my-workspace"]);
 const ledgerFns=["findOne","insertOne","replaceOne"];
 const transportFns=["issueTicket","issueLease","consumeTicket","isEligible","getSharedDeadline","release","close"];
 
@@ -114,9 +114,7 @@ export async function openPrivateReviewedHostedStage({env,evidence,assetConfig,c
     const deny=res=>res.status(404).json({available:false});
     const parse=express.json({limit:"8kb",strict:true});
     app.use((req,res,next)=>{
-      const notesForm=Boolean(sender)&&req.method==="GET"&&req.path==="/screening/my-workspace";
-      res.set({"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":notesForm?"strict-origin":"no-referrer",
-        "Content-Security-Policy":"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' wss://videomeet-ai-staging.onrender.com; frame-ancestors 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; worker-src 'self'; form-action 'self'"+(notesForm?" https://videomeet-notes-rehearsal.onrender.com":"")+"; base-uri 'none'"});
+      res.set(privateReviewedDocumentHeaders({method:req.method,path:req.path,notesReceiverReady:Boolean(sender)}));
       return next();
     });
     app.get("/healthz",(_req,res)=>res.json({ok:true}));
