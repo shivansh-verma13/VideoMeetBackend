@@ -48,6 +48,18 @@ export async function openPrivateReviewedAtlas({env,approvedAtlas,endsAt,now=Dat
       findOne(filter,options={}) {
         return open() ? collection.findOne(live(filter),{projection:options.projection,sort:options.sort,...reads}) : null;
       },
+      find(filter,options={}) {
+        const {limit}=options;
+        if(!Number.isSafeInteger(limit)||limit<1||limit>6)throw fail();
+        return {async toArray(){
+          if(!open())return [];
+          const rows=await collection.find(live(filter),{
+            projection:options.projection,sort:options.sort,limit,...reads,
+            maxTimeMS:Math.min(reads.maxTimeMS,1500),
+          }).toArray();
+          return open()?rows.slice(0,limit):[];
+        }};
+      },
       insertOne(value) {
         if(!open())throw fail();
         return collection.insertOne({...value,purgeAt:new Date(endsAt)},writes);
