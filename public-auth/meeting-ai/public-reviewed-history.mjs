@@ -10,7 +10,7 @@ const readOpts={maxTimeMS:2000,readPreference:"primary"};
 const writeOpts={writeConcern:{w:"majority",wtimeoutMS:2000}};
 
 export function createPublicReviewedHistory({enabled=false,collection,tenantId="public-videomeet",now=Date.now,retentionMs=DAY,
-  insertReviewedRow=row=>collection.insertOne(row,writeOpts)}={}){
+  insertReviewedRow=row=>collection.insertOne(row,writeOpts),revokeRow=(filter,update)=>collection.updateOne(filter,update,writeOpts)}={}){
   if(enabled!==true)return null;
   if(!id(tenantId)||typeof now!=="function"||typeof insertReviewedRow!=="function"||!Number.isSafeInteger(retentionMs)||retentionMs<1||retentionMs>DAY||
       !["findOne","find","insertOne","updateOne","createIndex"].every(name=>typeof collection?.[name]==="function"))
@@ -73,9 +73,9 @@ export function createPublicReviewedHistory({enabled=false,collection,tenantId="
   }
   async function revoke(actor,scope){
     if(!actorOk(actor)||!id(scope?.roomId)||!id(scope.epoch)||!stamp(now()))return false;
-    const result=await collection.updateOne({tenantId,participantIds:actor.accountId,
+    const result=await revokeRow({tenantId,participantIds:actor.accountId,
       _id:key(tenantId,scope.roomId),roomId:scope.roomId,epoch:scope.epoch,expiresAt:{$gt:now()}},
-      {$set:{state:"revoked"},$unset:{segments:"",receiptDigest:"",ownerId:""}},writeOpts);
+      {$set:{state:"revoked"},$unset:{segments:"",receiptDigest:"",ownerId:""}});
     // Tombstone keeps the original expiry and prevents retries resurrecting text.
     return result?.acknowledged===true&&result.matchedCount===1;
   }

@@ -127,10 +127,13 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   const siteConfig = async (req, res, proxied = false) => {
     const live=proxied && publicPilot?.isAvailable()===true;
     const aiVisible=live && publicCallScope && publicHistory && (!rehearsalIds || Boolean(await aiSessionUser(req)));
+    const atlasReady=aiVisible&&publicHistory.atlas
+      ? await publicHistory.atlas.ready().catch(()=>false) : false;
     return res.json({
     mode: auth ? "product" : "sample",
     ...(aiVisible ? {publicMeetingAI:true} : {}),
     ...(aiVisible && publicMeetingLive.semantic ? {semanticSearchModel:publicMeetingLive.semantic.model} : {}),
+    ...(aiVisible ? {retainedVectorSearchBackend:atlasReady?"mongodb-atlas":"local"} : {}),
     ...(aiVisible && publicNotes ? {notesOrigin:publicNotes.notesOrigin} : {}),
     ...(!proxied && inviteCalls ? { relayMode: "invite-beta" } : live ? {
       relayMode:"public-pilot", signalingOrigin:auth.origin, signalingTransport:"websocket-ticket",
