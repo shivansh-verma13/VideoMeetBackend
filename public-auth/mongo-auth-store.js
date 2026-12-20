@@ -53,7 +53,7 @@ export async function openMongoAuthStore(uri, {mode = "staging"} = {}) {
       async openPublicReviewedHistory({now=Date.now,retentionMs,semantic}={}) {
         if (mode!=="public") throw Error("Only public accounts can retain public reviewed history.");
         const {createPublicReviewedHistory}=await import("./meeting-ai/public-reviewed-history.mjs");
-        let atlas;
+        let atlas,atlasFailure="encoder-unavailable";
         if(semantic) {
           try {
             const {createAtlasReviewedVectors}=await import("./meeting-ai/atlas-reviewed-vectors.mjs");
@@ -61,8 +61,10 @@ export async function openMongoAuthStore(uri, {mode = "staging"} = {}) {
               semantic,transaction,now});
             await candidate.ensure();
             atlas=candidate;
-          } catch {
-            console.warn("Atlas vector index unavailable. Using bounded local semantic retrieval.");
+          } catch (error) {
+            atlasFailure=error?.code===13?"permission-denied":"provisioning-unavailable";
+            console.warn("Atlas vector index unavailable.",{reason:atlasFailure,
+              code:Number.isSafeInteger(error?.code)?error.code:undefined});
           }
         }
         const history=createPublicReviewedHistory({enabled:true,collection:reviewedHistory,now,retentionMs,
@@ -84,7 +86,7 @@ export async function openMongoAuthStore(uri, {mode = "staging"} = {}) {
           }),
         });
         await history.ensureIndexes();
-        return Object.freeze({...history,atlas});
+        return Object.freeze({...history,atlas,atlasFailure});
       },
       async openPublicRelayLedger(id) {
         if (mode!=="public") throw Error("Only public account storage can manage the public relay budget.");

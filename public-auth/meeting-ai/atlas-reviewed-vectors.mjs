@@ -53,14 +53,17 @@ export function createAtlasReviewedVectors({collection,historyCollection,semanti
       });
     }
   }
-  let readyUntil=0,checkedUntil=0;
-  async function ready(){
-    if(readyUntil>now())return true;
-    if(checkedUntil>now())return false;
+  let checkedUntil=0,lastStatus="unavailable";
+  async function status(){
+    if(checkedUntil>now())return lastStatus;
     const [index]=await collection.listSearchIndexes(atlasIndexName).toArray();
-    if(index?.queryable===true&&index.status==="READY"){readyUntil=now()+30000;return true;}
-    checkedUntil=now()+10000;return false;
+    lastStatus=index?.queryable===true&&index.status==="READY"?"ready":
+      ["BUILDING","PENDING","FAILED","STALE","DELETING"].includes(index?.status)
+      ? index.status.toLowerCase() : "unavailable";
+    checkedUntil=now()+10000;
+    return lastStatus;
   }
+  async function ready(){return await status()==="ready";}
   async function search(actor,{scopes,vector}){
     if(actor?.tenantId!=="public-videomeet"||!validId(actor.accountId)||!vectorOk(vector)||
       !Array.isArray(scopes)||!scopes.length||scopes.length>6||!scopes.every(s=>
@@ -85,5 +88,5 @@ export function createAtlasReviewedVectors({collection,historyCollection,semanti
     return results.map(r=>({score:r.score,ref:{type:"meetingSegment",meetingId:r.roomId,
       generation:r.epoch,revision:r.revision,segmentId:r.segmentId}}));
   }
-  return {ensure,write,remove,search,ready};
+  return {ensure,write,remove,search,ready,status};
 }
