@@ -97,11 +97,22 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
 
   // Explicit injection only: the production launcher still leaves this off.
   const publicHistory=typeof publicMeetingLive?.history?.persistClosed==="function" ? publicMeetingLive.history : null;
+  // During a hosted rehearsal, AI is visible and usable only by the named
+  // test accounts. This restriction never changes call admission.
+  const rehearsalIds=publicMeetingLive?.rehearsalIds;
+  const aiAccountAllowed=id=>!rehearsalIds || rehearsalIds.has(id);
+  const aiSessionUser=async req=>{
+    const user=await sessionUser(req);
+    return user&&aiAccountAllowed(user.id)?user:null;
+  };
   const publicCallScope=tickets && publicMeetingLive?.enabled===true
-    ? createPublicCallScope({getBinding:socket=>directBindings.get(socket), isEligible, history:publicHistory, now}) : null;
+    ? createPublicCallScope({getBinding:socket=>{
+      const binding=directBindings.get(socket);
+      return binding&&aiAccountAllowed(binding.userId)?binding:null;
+    }, isEligible, history:publicHistory, now}) : null;
 
   const publicNotes=publicCallScope && publicHistory && publicNotesEnv
-    ? createPublicNotesExport({env:publicNotesEnv,history:publicHistory,sessionUser}) : null;
+    ? createPublicNotesExport({env:publicNotesEnv,history:publicHistory,sessionUser:aiSessionUser}) : null;
 
   app.get("/healthz", (_req, res) => res.json({ ok: true }));
   app.use(["/auth", "/videomeet"], (req, res, next) => {
@@ -109,12 +120,13 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     if (auth && !sameOrigin(req)) return res.sendStatus(403);
     next();
   });
-  const siteConfig = (_req, res, proxied = false) => {
+  const siteConfig = async (req, res, proxied = false) => {
     const live=proxied && publicPilot?.isAvailable()===true;
+    const aiVisible=live && publicCallScope && publicHistory && (!rehearsalIds || Boolean(await aiSessionUser(req)));
     return res.json({
     mode: auth ? "product" : "sample",
-    ...(live && publicCallScope && publicHistory ? {publicMeetingAI:true} : {}),
-    ...(live && publicNotes ? {notesOrigin:publicNotes.notesOrigin} : {}),
+    ...(aiVisible ? {publicMeetingAI:true} : {}),
+    ...(aiVisible && publicNotes ? {notesOrigin:publicNotes.notesOrigin} : {}),
     ...(!proxied && inviteCalls ? { relayMode: "invite-beta" } : live ? {
       relayMode:"public-pilot", signalingOrigin:auth.origin, signalingTransport:"websocket-ticket",
     } : {}),
@@ -135,10 +147,10 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     netlifyRoutes.add("POST /videomeet/socket-ticket");
   }
   const publicPrep=auth?.secure && auth.mongoMode==="public" && netlifyProxy?.origin===CALL_BROWSER_ORIGIN
-    ? openPublicPrep(publicMeetingPrep,{sessionUser,
+    ? openPublicPrep(publicMeetingPrep,{sessionUser:aiSessionUser,
       verifiedBrowser:req=>trustedProxyOrigins.get(req)===netlifyProxy.origin,now}) : null;
   if(publicPrep)netlifyRoutes.add("POST /meeting-ai/speech/retained-answer");
-  const publicHistoryRoutes=publicCallScope&&openPublicHistory(publicHistory,sessionUser);
+  const publicHistoryRoutes=publicCallScope&&openPublicHistory(publicHistory,aiSessionUser);
   if(publicNotes){
     netlifyRoutes.add("POST /meeting-ai/history-export");
     app.use(publicNotes.readRouter);
@@ -162,7 +174,7 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   });
   app.get("/netlify/videomeet/config", (req, res) => siteConfig(req, res, true));
   app.use("/netlify/auth", users);
-  if(publicCallScope)app.use("/netlify/meeting-ai",openPublicCallRoutes(publicCallScope,sessionUser,{allowKeep:Boolean(publicHistory)}));
+  if(publicCallScope)app.use("/netlify/meeting-ai",openPublicCallRoutes(publicCallScope,aiSessionUser,{allowKeep:Boolean(publicHistory)}));
   if(publicNotes)app.use("/netlify/meeting-ai",publicNotes.router);
   if(publicHistoryRoutes)app.use("/netlify/meeting-ai",publicHistoryRoutes);
   if(publicPrep)app.use("/netlify/meeting-ai/speech/retained-answer",publicPrep);

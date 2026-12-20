@@ -13,8 +13,15 @@ try {
   // A failed optional AI dependency must never interrupt the existing call pilot.
   if(env.VIDEOMEET_PUBLIC_MEETING_AI==="true" && netlifyCallPilot) {
     try {
+      let rehearsalIds;
+      if(env.VIDEOMEET_AI_REHEARSAL_ONLY==="true" || env.VIDEOMEET_AI_REHEARSAL_ACCOUNT_IDS) {
+        const ids=(env.VIDEOMEET_AI_REHEARSAL_ACCOUNT_IDS||"").split(",").map(x=>x.trim());
+        if(ids.length!==2 || new Set(ids).size!==2 || ids.some(id=>!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)))
+          throw Error("Invalid rehearsal accounts.");
+        rehearsalIds=new Set(ids);
+      }
       const history=await authStore.openPublicReviewedHistory();
-      publicMeetingLive={enabled:true,history};
+      publicMeetingLive={enabled:true,history,rehearsalIds};
       publicMeetingPrep={enabled:true,tenantId:"public-videomeet",ledger:history,available:()=>true};
     } catch {
       console.warn("Public meeting AI unavailable. Existing calling remains available.");
