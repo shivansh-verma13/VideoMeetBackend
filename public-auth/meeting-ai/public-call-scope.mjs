@@ -3,7 +3,7 @@ import { createSpeechCitedAnswer } from "./speech-cited-answer.mjs";
 
 // In-memory live scope follows the signaling process. It never authorizes
 // retained reads or handles raw audio. Restart fails closed.
-export function createPublicCallScope({getBinding, isEligible, history, now=Date.now}) {
+export function createPublicCallScope({getBinding, isEligible, history, semantic, now=Date.now}) {
   const byAccount=new Map(), byRoom=new Map(), byCall=new WeakMap();
   const bindingFor=socket=>{
     const b=socket && getBinding(socket);
@@ -122,7 +122,7 @@ export function createPublicCallScope({getBinding, isEligible, history, now=Date
       if(!fence.current()||principal.accountId!==actor.accountId||ref.epoch!==epoch||
         ref.roomId!==roomId||ref.revision!==revision)return null;
       return {segments:room.lines.filter(line=>line.revision<=revision)};
-    }});
+    }},{semantic});
     const result=await compose({accountId:actor.accountId,tenantId:"public-videomeet"},
       {roomId,epoch,revision},question.trim());
     return await eligible(room) && fence.current()?result:null;

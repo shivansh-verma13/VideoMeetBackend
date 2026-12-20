@@ -10,7 +10,7 @@ export function openPublicPrep(candidate,{sessionUser,verifiedBrowser,now=Date.n
   if(candidate?.enabled!==true)return null;
   if(!id(candidate.tenantId)||[candidate.available,sessionUser,verifiedBrowser].some(f=>typeof f!=="function"))return null;
   let answer;
-  try {answer=createRetainedMeetingSearch(candidate.ledger,{hybrid:candidate.hybrid});}
+  try {answer=createRetainedMeetingSearch(candidate.ledger,{hybrid:candidate.hybrid,semantic:candidate.semantic});}
   catch{return null;}
   const active=new Set();
   const router=express.Router();

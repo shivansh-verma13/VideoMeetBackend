@@ -28,11 +28,16 @@ export function relevanceScore(q,s){
      ? Math.max(2,overlap) : 0;
  return overlap;
 }
-function relevant(q,s){
+function relevant(q,s,semanticQuery){
  const a=terms(q);
- return a.size>0 && relevanceScore(q,s)>=Math.min(a.size,2);
+ if(!a.size) return false;
+ if(relevanceScore(q,s)>=Math.min(a.size,2)) return true;
+ // Ownership and signed-document timing questions already have stricter evidence rules.
+ if(qrOwnershipQuestion.test(q.trim()) || (timingQuestion.test(q.trim()) && signedArtifact.test(q) && handoff.test(q))) return false;
+ // Recompute against the authorized quote. A candidate's ranking score cannot grant access.
+ return semanticQuery?.cosine(s) >= 0.68;
 }
-export function createCitedAnswerComposer({retrieve,resolveEvidence}={}){
+export function createCitedAnswerComposer({retrieve,resolveEvidence,semanticQuery}={}){
  if(typeof retrieve!=="function"||typeof resolveEvidence!=="function")throw new TypeError("Trusted retrieval and citation adapters required");
  return Object.freeze({async answer(principal,{meetingIds,question}={}){
   // principal and allowed meeting IDs come from the authenticated route, never a request body.
@@ -55,7 +60,7 @@ export function createCitedAnswerComposer({retrieve,resolveEvidence}={}){
    // Do not use retrieval snippets directly. Missing, stale, and revoked refs fail closed.
    const segment=await resolveEvidence(scope,ref);
    if(segment?.segmentId!==ref.segmentId||typeof segment.text!=="string"||!segment.text.trim()||
-     segment.text.length>1000||!relevant(question,segment.text))continue;
+     segment.text.length>1000||!relevant(question,segment.text,semanticQuery))continue;
    evidence.push({evidenceId,ref});
    body.push({kind:"transcript_quote",text:segment.text,evidenceIds:[evidenceId]});
    if(body.length===3)break;

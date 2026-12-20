@@ -21,8 +21,17 @@ try {
         rehearsalIds=new Set(ids);
       }
       const history=await authStore.openPublicReviewedHistory();
-      publicMeetingLive={enabled:true,history,rehearsalIds};
-      publicMeetingPrep={enabled:true,tenantId:"public-videomeet",ledger:history,available:()=>true};
+      let semantic;
+      if (env.VIDEOMEET_SENTENCE_SEARCH !== "false") {
+        try {
+          const {loadSentenceSearch}=await import("../meeting-ai/sentence-search.mjs");
+          semantic=await loadSentenceSearch();
+        } catch {
+          console.warn("Sentence model unavailable. Using confirmed lexical search.");
+        }
+      }
+      publicMeetingLive={enabled:true,history,rehearsalIds,semantic};
+      publicMeetingPrep={enabled:true,tenantId:"public-videomeet",ledger:history,semantic,available:()=>true};
     } catch {
       console.warn("Public meeting AI unavailable. Existing calling remains available.");
     }

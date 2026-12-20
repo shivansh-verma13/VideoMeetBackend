@@ -113,7 +113,7 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     ? createPublicCallScope({getBinding:socket=>{
       const binding=directBindings.get(socket);
       return binding&&aiAccountAllowed(binding.userId)?binding:null;
-    }, isEligible, history:publicHistory, now}) : null;
+    }, isEligible, history:publicHistory, semantic:publicMeetingLive.semantic, now}) : null;
 
   const publicNotes=publicCallScope && publicHistory && publicNotesEnv
     ? createPublicNotesExport({env:publicNotesEnv,history:publicHistory,sessionUser:aiSessionUser}) : null;
@@ -130,6 +130,7 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     return res.json({
     mode: auth ? "product" : "sample",
     ...(aiVisible ? {publicMeetingAI:true} : {}),
+    ...(aiVisible && publicMeetingLive.semantic ? {semanticSearchModel:publicMeetingLive.semantic.model} : {}),
     ...(aiVisible && publicNotes ? {notesOrigin:publicNotes.notesOrigin} : {}),
     ...(!proxied && inviteCalls ? { relayMode: "invite-beta" } : live ? {
       relayMode:"public-pilot", signalingOrigin:auth.origin, signalingTransport:"websocket-ticket",

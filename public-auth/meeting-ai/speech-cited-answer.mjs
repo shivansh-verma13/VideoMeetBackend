@@ -3,7 +3,7 @@ import { createStagedHybridRetrieval } from "./staged-hybrid-retrieval.mjs";
 
 // Call context and optional candidate providers are supplied by the server.
 // A provider may suggest a segment ID but cannot authorize it or supply its quote.
-export function createSpeechCitedAnswer(ledger, { finalized = false, hybrid } = {}) {
+export function createSpeechCitedAnswer(ledger, { finalized = false, hybrid, semantic } = {}) {
   const readRevision = finalized ? ledger?.readFinalizedSpeech : ledger?.readRevision;
   if (typeof readRevision !== "function") throw new TypeError("Consent ledger required");
   if (hybrid && (typeof hybrid.embedLocal !== "function" || typeof hybrid.vector !== "function")) {
@@ -26,6 +26,22 @@ export function createSpeechCitedAnswer(ledger, { finalized = false, hybrid } = 
         ref: { type: "meetingSegment", meetingId: roomId, generation: epoch, revision, segmentId: s.segmentId },
       })).sort((a, b) => b.score - a.score);
     };
+    const semanticQuery = semantic?.query(question);
+    const rankLive = async (p, args) => {
+      const snapshot = await resolveSnapshot(p);
+      const rows = (snapshot?.segments || []).slice(-80).filter(s => typeof s.text === "string" && typeof s.speakerId === "string");
+      const documents = rows.map(s => ({text:s.text, ref:{type:"meetingSegment",meetingId:roomId,generation:epoch,revision,segmentId:s.segmentId}}));
+      const ranked = await semanticQuery.rank(documents);
+      const exact = await lexical(p, args);
+      const scores = new Map();
+      for (const list of [ranked, exact.filter(x=>x.score>0)]) {
+        list.slice(0,10).forEach((hit,index)=>{
+          const id = hit.ref.segmentId;
+          scores.set(id,{ref:hit.ref,score:(scores.get(id)?.score || 0)+1/(21+index)});
+        });
+      }
+      return [...scores.values()].sort((a,b)=>b.score-a.score);
+    };
     const retrieve = hybrid ? createStagedHybridRetrieval({
       lexical,
       vector: async (p, query) => {
@@ -39,8 +55,8 @@ export function createSpeechCitedAnswer(ledger, { finalized = false, hybrid } = 
       resolveEvidence,
       dimension: hybrid.dimension,
       vectorEnabled: true,
-    }).retrieve : lexical;
-    const compose = createCitedAnswerComposer({ retrieve, resolveEvidence });
+    }).retrieve : semanticQuery ? rankLive : lexical;
+    const compose = createCitedAnswerComposer({ retrieve, resolveEvidence, semanticQuery });
     return compose.answer(principal, { meetingIds: [roomId], question });
   };
 }

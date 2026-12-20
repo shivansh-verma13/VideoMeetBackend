@@ -7,7 +7,7 @@ export const retainedSearchLimit=6;
 const abstain=()=>({status:"no_answer",reason:"insufficient_authorized_evidence",body:[],evidence:[],
   requiresApprovalForActions:true,actions:[],saved:false});
 
-export function createRetainedMeetingSearch(ledger,{hybrid}={}){
+export function createRetainedMeetingSearch(ledger,{hybrid,semantic}={}){
   if(typeof ledger?.locateRecentReviewedMeetings!=="function" ||
       typeof ledger?.readFinalizedSpeech!=="function") throw TypeError("Scoped reviewed meeting ledger required");
   if(hybrid && (![hybrid.embedLocal,hybrid.vector].every(f=>typeof f==="function") ||
@@ -22,6 +22,7 @@ export function createRetainedMeetingSearch(ledger,{hybrid}={}){
       scopes.set(item.roomId,{roomId:item.roomId,epoch:item.epoch,revision:item.revision});
     }
     if(!scopes.size)return abstain();
+    const semanticQuery=semantic?.query(question);
     const read=(actor,scope)=>ledger.readFinalizedSpeech(actor,scope);
     const resolveEvidence=async(actor,ref)=>{
       const scope=scopes.get(ref.meetingId);
@@ -45,9 +46,9 @@ export function createRetainedMeetingSearch(ledger,{hybrid}={}){
       // this request. There is no cross-request cache or derived database.
       const documents=await authorizedDocuments(actor,meetingIds);
       const lex=lexicalCandidates(documents,query);
-      const vector=createLocalReviewedVectorIndex(documents).search(query);
+      const vector=semanticQuery ? await semanticQuery.rank(documents) : createLocalReviewedVectorIndex(documents).search(query);
       const fused=new Map();
-      for(const [rows,weight] of [[lex,1],[vector,.65]]){
+      for(const [rows,weight] of [[lex,1],[vector,semanticQuery ? 1 : .65]]){
         for(const [rank,hit] of rows.entries()){
           const key=JSON.stringify(hit.ref);
           fused.set(key,{ref:hit.ref,score:(fused.get(key)?.score??0)+weight/(21+rank)});
@@ -62,7 +63,7 @@ export function createRetainedMeetingSearch(ledger,{hybrid}={}){
       // The adapter receives server-selected exact revisions, never a browser-supplied scope.
       vector:(actor,args)=>hybrid.vector(actor,{...args,scopes:args.meetingIds.map(id=>scopes.get(id))}),
     }).retrieve:localSearch;
-    return createCitedAnswerComposer({retrieve,resolveEvidence}).answer(principal,
+    return createCitedAnswerComposer({retrieve,resolveEvidence,semanticQuery}).answer(principal,
       {meetingIds:[...scopes.keys()],question});
   };
 }
