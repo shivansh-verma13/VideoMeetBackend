@@ -74,7 +74,9 @@ export async function openPrivateReviewedHostedStage({env,evidence,assetConfig,c
         ...(notes?.fetcher && {fetcher:notes.fetcher})});
     }
     const routes=createReviewedSpeechRoutes({admission,sessionUser,ledger,verifiedCallConsent:bridge,
-      observedIngress:ingress.browserMutation,reviewedOnly:true,notesAvailable:Boolean(sender),now});
+      observedIngress:ingress.browserMutation,reviewedOnly:true,notesAvailable:Boolean(sender),
+      retainedSearch:{principalFor:user=>ingress.active()&&accountIds.has(user?.id)?
+        {tenantId,accountId:user.id}:null},now});
     const app=express();app.disable("x-powered-by");
     const server=createServer(app);
     io=new Server(server,{transports:["websocket"],serveClient:false,
