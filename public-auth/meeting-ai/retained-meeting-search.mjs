@@ -23,6 +23,7 @@ export function createRetainedMeetingSearch(ledger,{hybrid,semantic}={}){
     }
     if(!scopes.size)return abstain();
     const semanticQuery=semantic?.query(question);
+    let retrievalBackend="local",vectorCandidateCount=0;
     const read=(actor,scope)=>ledger.readFinalizedSpeech(actor,scope);
     const resolveEvidence=async(actor,ref)=>{
       const scope=scopes.get(ref.meetingId);
@@ -51,6 +52,8 @@ export function createRetainedMeetingSearch(ledger,{hybrid,semantic}={}){
         try {
           const selected=meetingIds.map(id=>scopes.get(id)).filter(Boolean);
           vector=await ledger.atlas.search(actor,{scopes:selected,vector:semantic.embed(query)});
+          retrievalBackend="mongodb-atlas";
+          vectorCandidateCount=vector.length;
         } catch {
           // Search indexes build asynchronously and may be temporarily unavailable.
           // The same scoped, freshly read documents remain the fallback.
@@ -73,7 +76,8 @@ export function createRetainedMeetingSearch(ledger,{hybrid,semantic}={}){
       // The adapter receives server-selected exact revisions, never a browser-supplied scope.
       vector:(actor,args)=>hybrid.vector(actor,{...args,scopes:args.meetingIds.map(id=>scopes.get(id))}),
     }).retrieve:localSearch;
-    return createCitedAnswerComposer({retrieve,resolveEvidence,semanticQuery}).answer(principal,
+    const result=await createCitedAnswerComposer({retrieve,resolveEvidence,semanticQuery}).answer(principal,
       {meetingIds:[...scopes.keys()],question});
+    return {...result,retrievalBackend,vectorCandidateCount};
   };
 }
