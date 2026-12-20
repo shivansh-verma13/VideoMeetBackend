@@ -61,6 +61,7 @@ export async function openMongoAuthStore(uri, {mode = "staging"} = {}) {
               semantic,transaction,now});
             await candidate.ensure();
             atlas=candidate;
+            atlas.startProbe();
           } catch (error) {
             atlasFailure=error?.code===13?"permission-denied":"provisioning-unavailable";
             console.warn("Atlas vector index unavailable.",{reason:atlasFailure,

@@ -1,4 +1,4 @@
-import {createHash} from "node:crypto";
+import {createHash,randomUUID} from "node:crypto";
 
 export const atlasIndexName="public_reviewed_sentence_v1";
 export const atlasDefinition={fields:[
@@ -64,6 +64,40 @@ export function createAtlasReviewedVectors({collection,historyCollection,semanti
     return lastStatus;
   }
   async function ready(){return await status()==="ready";}
+  async function vectorSearch(actor,scopes,vector){
+    const filter={$and:[{tenantId:actor.tenantId},{participantIds:actor.accountId},{expiresAt:{$gt:now()}},
+      {$or:scopes.map(({roomId,epoch,revision})=>({roomId,epoch,revision}))}]};
+    return collection.aggregate([{$vectorSearch:{index:atlasIndexName,path:"embedding",
+      queryVector:vector,numCandidates:200,limit:10,filter}},
+      {$project:{_id:0,roomId:1,epoch:1,revision:1,segmentId:1,score:{$meta:"vectorSearchScore"}}}
+    ],{maxTimeMS:2500}).toArray();
+  }
+  let probeState="pending",probeStarted=false;
+  function startProbe(){
+    if(probeStarted)return;
+    probeStarted=true;
+    // Isolated synthetic tenant, inaccessible to public queries. TTL also
+    // removes the probe if the process exits before the finally block.
+    void (async()=>{
+      const token=randomUUID(),tenantId="videomeet-index-probe";
+      const scope={roomId:token,epoch:token,revision:1};
+      const embedding=semantic.embed("Synthetic index verification.");
+      try{
+        if(!vectorOk(embedding))throw Error("Invalid probe vector");
+        await collection.insertOne({_id:token,tenantId,participantIds:[token],...scope,
+          segmentId:token,embedding,expiresAt:now()+300000,purgeAt:new Date(now()+300000)});
+        for(let attempt=0;attempt<24;attempt++){
+          if(await ready()){
+            const hits=await vectorSearch({tenantId,accountId:token},[scope],embedding);
+            if(hits.some(hit=>hit.segmentId===token)){probeState="passed";return;}
+          }
+          await new Promise(resolve=>setTimeout(resolve,5000));
+        }
+        probeState="failed";
+      }catch{probeState="failed";}
+      finally{try{await collection.deleteOne({_id:token,tenantId});}catch{}}
+    })();
+  }
   async function search(actor,{scopes,vector}){
     if(actor?.tenantId!=="public-videomeet"||!validId(actor.accountId)||!vectorOk(vector)||
       !Array.isArray(scopes)||!scopes.length||scopes.length>6||!scopes.every(s=>
@@ -79,14 +113,9 @@ export function createAtlasReviewedVectors({collection,historyCollection,semanti
         expiresAt:{$gt:now()},vectorVersion:{$ne:1}},{$set:{vectorVersion:1}},opts);
       if(touched.matchedCount)await write(candidate,opts);
     });
-    const filter={$and:[{tenantId:actor.tenantId},{participantIds:actor.accountId},{expiresAt:{$gt:now()}},
-      {$or:scopes.map(({roomId,epoch,revision})=>({roomId,epoch,revision}))}]};
-    const results=await collection.aggregate([{$vectorSearch:{index:atlasIndexName,path:"embedding",
-      queryVector:vector,numCandidates:200,limit:10,filter}},
-      {$project:{_id:0,roomId:1,epoch:1,revision:1,segmentId:1,score:{$meta:"vectorSearchScore"}}}
-    ],{maxTimeMS:2500}).toArray();
+    const results=await vectorSearch(actor,scopes,vector);
     return results.map(r=>({score:r.score,ref:{type:"meetingSegment",meetingId:r.roomId,
       generation:r.epoch,revision:r.revision,segmentId:r.segmentId}}));
   }
-  return {ensure,write,remove,search,ready,status};
+  return {ensure,write,remove,search,ready,status,startProbe,probeStatus:()=>probeState};
 }

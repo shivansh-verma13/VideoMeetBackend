@@ -48,3 +48,20 @@ test("queries only authorized exact revisions and returns references for revalid
   assert.deepEqual(await atlas.search({...actor,tenantId:"other"},{scopes,vector:embedding}),[]);
   assert.deepEqual(await atlas.search(actor,{scopes,vector:[NaN]}),[]);
 });
+test("probe runs the same vector pipeline in an isolated tenant and removes its row",async()=>{
+  let doc,deleted,pipeline;
+  const collection={
+    listSearchIndexes:()=>({toArray:async()=>[{status:"READY",queryable:true}]}),
+    insertOne:async row=>{doc=row;},
+    aggregate:p=>{pipeline=p;return {toArray:async()=>[{segmentId:doc.segmentId}]};},
+    deleteOne:async filter=>{deleted=filter;}
+  };
+  const atlas=createAtlasReviewedVectors({collection,historyCollection:{},transaction:async()=>{},
+    semantic:{dimension:64,embed:()=>embedding}});
+  atlas.startProbe();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(atlas.probeStatus(),"passed");
+  assert.equal(doc.tenantId,"videomeet-index-probe");
+  assert.equal(pipeline[0].$vectorSearch.filter.$and[0].tenantId,doc.tenantId);
+  assert.equal(deleted._id,doc._id);
+});
