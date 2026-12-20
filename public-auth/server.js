@@ -173,7 +173,13 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     res.set("Cache-Control", "no-store").vary("Origin");
     if (!netlifyProxy || !netlifyRoutes.has(req.method + " " + req.path)) return res.sendStatus(404);
     if (!isVerifiedNetlifyRequest(req, netlifyProxy, now)) return res.sendStatus(403);
-    if(rehearsalIds && req.path.startsWith("/meeting-ai/"))res.set("X-VideoMeet-Rehearsal-Route","1");
+    if(rehearsalIds && req.path.startsWith("/meeting-ai/")){
+      res.set("X-VideoMeet-Rehearsal-Route","1");
+      return sessionUser(req).then(user=>{
+        res.set("X-VideoMeet-Rehearsal-Session",user ? (aiAccountAllowed(user.id)?"allowed":"restricted") : "missing");
+        next();
+      });
+    }
     trustedProxyOrigins.set(req, netlifyProxy.origin);
     next();
   });
