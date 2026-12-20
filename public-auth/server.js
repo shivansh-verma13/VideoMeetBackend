@@ -7,6 +7,7 @@ import { authConfig, createAuthRouter } from "./auth.js";
 import { isVerifiedNetlifyRequest, readNetlifyProxyConfig } from "./netlify-proxy.js";
 import { CALL_BROWSER_ORIGIN, createNetlifyCallTickets, isDirectNetlifyWebSocket } from "./netlify-call-tickets.js";
 import { registerCallSignaling } from "./signaling.js";
+import { openPublicPrep } from "./meeting-ai/public-prep-route.mjs";
 
 export function readVideoMeetConfig(env = process.env) {
   const auth = authConfig(env);
@@ -28,7 +29,7 @@ export function readVideoMeetConfig(env = process.env) {
 }
 
 export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy = null } = {}, {
-  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal, netlifyCallPilot,
+  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal, netlifyCallPilot, publicMeetingPrep,
 } = {}) {
   const root = uiDir === null ? null : realpathSync(uiDir);
   if (root && !statSync(join(root, "index.html")).isFile()) throw new Error("Expected a built VideoMeet UI.");
@@ -118,6 +119,10 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     netlifyRoutes.add("POST /videomeet/relay");
     netlifyRoutes.add("POST /videomeet/socket-ticket");
   }
+  const publicPrep=auth?.secure && auth.mongoMode==="public" && netlifyProxy?.origin===CALL_BROWSER_ORIGIN
+    ? openPublicPrep(publicMeetingPrep,{sessionUser,
+      verifiedBrowser:req=>trustedProxyOrigins.get(req)===netlifyProxy.origin,now}) : null;
+  if(publicPrep)netlifyRoutes.add("POST /meeting-ai/speech/retained-answer");
   app.use("/netlify", (req, res, next) => {
     res.set("Cache-Control", "no-store").vary("Origin");
     if (!netlifyProxy || !netlifyRoutes.has(req.method + " " + req.path)) return res.sendStatus(404);
@@ -127,6 +132,7 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   });
   app.get("/netlify/videomeet/config", (req, res) => siteConfig(req, res, true));
   app.use("/netlify/auth", users);
+  if(publicPrep)app.use("/netlify/meeting-ai/speech/retained-answer",publicPrep);
   if (tickets) {
     app.post("/netlify/videomeet/relay", async (req,res) => {
       try {
