@@ -10,9 +10,19 @@ Captions run in the browser using the pinned Vosk English model. Shared text
 requires both participants to consent and the speaker to confirm each line.
 Both participants must approve the exact displayed revision before hang-up.
 History expires within 24 hours, and either participant can remove it.
-Retrieval builds a request-scoped sparse TF-IDF index from authorized revisions
-and rechecks evidence before quoting. No hosted embedding service or persistent
-vector collection is used.
+The Render backend loads the bundled English potion-base-2M sentence model when
+public meeting AI starts. It embeds the question and authorized confirmed lines
+into 64-dimensional vectors, searches by exact cosine similarity, combines
+lexical and semantic ranks, and rereads the source revision before quoting.
+Search covers up to 80 live lines or six saved revisions with up to 80 lines
+each. The server discards the derived document vectors after each request.
+The deployed config advertises `semanticSearchModel` when initialization succeeds.
+
+Set `VIDEOMEET_SENTENCE_SEARCH=false` to use the existing lexical live search
+and lexical/TF-IDF retained search. Model validation failure also selects this
+fallback. Hosted tests should include a paraphrase with zero shared content
+words, an unrelated question, and removal of the matched recap.
+See the [model provenance](potion-base-2M/README.md) for weights and license.
 
 Notes export additionally requires `VIDEOMEET_PUBLIC_NOTES_EXPORT=true` on
 VideoMeet and `NOTES_PUBLIC_MEETING_EXPORT=true` on Notes. Both services need
