@@ -103,6 +103,10 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   const aiAccountAllowed=id=>!rehearsalIds || rehearsalIds.has(id);
   const aiSessionUser=async req=>{
     const user=await sessionUser(req);
+    if(rehearsalIds && (!user || !aiAccountAllowed(user.id)) && req.originalUrl.startsWith("/netlify/meeting-ai/")) {
+      console.warn("AI rehearsal request denied",{route:req.path.split("?")[0],
+        hasCookie:typeof req.headers.cookie==="string",authenticated:Boolean(user)});
+    }
     return user&&aiAccountAllowed(user.id)?user:null;
   };
   const publicCallScope=tickets && publicMeetingLive?.enabled===true
