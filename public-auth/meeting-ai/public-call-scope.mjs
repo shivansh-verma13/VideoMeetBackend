@@ -58,6 +58,7 @@ export function createPublicCallScope({getBinding, isEligible, history, now=Date
   }
   const state=(room,p)=>({roomId:room.id,expiresAt:room.expiresAt,
     optedIn:p.optedIn,consentVersion:p.version,bothOptedIn:room.peers.every(x=>x.optedIn),
+    sharedLines:room.peers.every(x=>x.optedIn)?room.lines.map(({segmentId,text})=>({segmentId,text})):[],
     ...(history&&{transcriptRevision:room.transcriptRevision,
       keepVersion:p.keepVersion,keepApproved:room.approvals.get(p.userId)===room.transcriptRevision,
       bothKeepApproved:room.peers.every(x=>room.approvals.get(x.userId)===room.transcriptRevision)})});
@@ -89,17 +90,19 @@ export function createPublicCallScope({getBinding, isEligible, history, now=Date
   }
   // A consumer must carry this revision into its write fence; authorizing once
   // is not permission to publish after a participant withdraws or leaves.
-  async function authorize(actor,roomId) {
+  async function authorize(actor,roomId,consentVersion) {
     const room=byRoom.get(roomId);
-    if(!peer(room,actor)||!await eligible(room)||!room.peers.every(p=>p.optedIn)) return null;
+    const member=peer(room,actor);
+    if(!member||!await eligible(room)||!room.peers.every(p=>p.optedIn)||
+      (consentVersion!==undefined&&member.version!==consentVersion)) return null;
     const revision=room.revision;
     return Object.freeze({roomId,revision,expiresAt:room.expiresAt,
       current:()=>Boolean(peer(room,actor)) && room.revision===revision && room.peers.every(p=>p.optedIn)});
   }
-  async function appendReviewed(actor,{roomId,clientLineId,text}) {
-    if (typeof clientLineId!=="string" || !/^[A-Za-z0-9_-]{1,80}$/.test(clientLineId) ||
+  async function appendReviewed(actor,{roomId,consentVersion,clientLineId,text}) {
+    if (!Number.isSafeInteger(consentVersion)||consentVersion<0||typeof clientLineId!=="string" || !/^[A-Za-z0-9_-]{1,80}$/.test(clientLineId) ||
         typeof text!=="string" || !text.trim() || text.length>1000) return null;
-    const fence=await authorize(actor,roomId), room=byRoom.get(roomId);
+    const fence=await authorize(actor,roomId,consentVersion), room=byRoom.get(roomId);
     if(!fence?.current())return null;
     const previous=room.lines.find(x=>x.speakerId===actor.accountId&&x.clientLineId===clientLineId);
     if(previous)return previous.text===text.trim()?{segmentId:previous.segmentId,revision:previous.revision}:null;
@@ -109,9 +112,9 @@ export function createPublicCallScope({getBinding, isEligible, history, now=Date
     room.lines.push({segmentId,revision,clientLineId,speakerId:actor.accountId,text:text.trim()});
     return {segmentId,revision};
   }
-  async function answer(actor,{roomId,question}) {
-    if(typeof question!=="string" || !question.trim() || question.length>250)return null;
-    const fence=await authorize(actor,roomId), room=byRoom.get(roomId);
+  async function answer(actor,{roomId,consentVersion,question}) {
+    if(!Number.isSafeInteger(consentVersion)||consentVersion<0||typeof question!=="string" || !question.trim() || question.length>250)return null;
+    const fence=await authorize(actor,roomId,consentVersion), room=byRoom.get(roomId);
     if(!fence?.current())return null;
     const epoch=room.epoch, revision=room.transcriptRevision;
     // Never send raw candidates to a model or construct a quote from a client-supplied identity.

@@ -33,9 +33,22 @@ export function openPublicPrep(candidate,{sessionUser,verifiedBrowser,now=Date.n
     active.add(accountId);
     try {
       const start=now();
-      const result=await answer({accountId,tenantId:candidate.tenantId},body.question.trim());
+      const principal={accountId,tenantId:candidate.tenantId};
+      const result=await answer(principal,body.question.trim());
       const session=await sessionUser(req);
       if(!usable()||session?.id!==accountId||now()-start>5000)return res.sendStatus(404);
+      if(result.status==="cited_excerpts"){
+        const checks=await Promise.all(result.evidence.map(async ({evidenceId,ref})=>{
+          const row=await candidate.ledger.readFinalizedSpeech(principal,{
+            roomId:ref.meetingId,epoch:ref.generation,revision:ref.revision
+          });
+          const quote=result.body.find(line=>line.evidenceIds.includes(evidenceId));
+          return Boolean(quote&&row?.segments.some(line=>line.segmentId===ref.segmentId&&line.text===quote.text));
+        }));
+        if(!usable()||now()-start>5000)return res.sendStatus(404);
+        if(checks.some(ok=>!ok))return res.json({status:"no_answer",reason:"insufficient_authorized_evidence",
+          body:[],evidence:[],requiresApprovalForActions:true,actions:[],saved:false});
+      }
       return res.json(result);
     }catch{return res.sendStatus(503);}
     finally{active.delete(accountId);}

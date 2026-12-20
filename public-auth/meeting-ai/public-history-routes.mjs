@@ -12,15 +12,19 @@ export function openPublicHistory(history,sessionUser){
     try{
       const a=await actor(req);
       if(!a)return res.sendStatus(401);
-      const [ref]=await history.locateRecentReviewedMeetings(a,1);
-      const row=ref&&await history.readFinalizedSpeech(a,ref);
+      const refs=(await history.locateRecentReviewedMeetings(a,6)).slice(0,6);
+      const ownerAccess=await Promise.all(refs.map(async ref=>
+        typeof history.readOwnerFinalizedSpeech==="function" &&
+        Boolean(await history.readOwnerFinalizedSpeech(a,ref))));
       if((await actor(req))?.accountId!==a.accountId)return res.sendStatus(401);
-      if(!row)return res.json({recap:null});
-      const verified=await history.readFinalizedSpeech(a,ref);
-      if(!verified)return res.json({recap:null});
-      // Only confirmed lines; no generated dates, speakers or commitments.
-      return res.json({recap:{roomId:row.roomId,epoch:row.epoch,expiresAt:row.expiresAt,
-        lines:verified.segments.slice(-8).map(({segmentId,text})=>({segmentId,text}))}});
+      // Re-read only after all optional ownership lookups. A withdrawal during
+      // those lookups must not release an older retained snapshot.
+      const rows=await Promise.all(refs.map(ref=>history.readFinalizedSpeech(a,ref)));
+      const recaps=rows.flatMap((row,index)=>row?[{
+        roomId:row.roomId,epoch:row.epoch,revision:row.revision,canExport:ownerAccess[index],expiresAt:row.expiresAt,
+        lines:row.segments.slice(-8).map(({segmentId,text})=>({segmentId,text}))
+      }]:[]);
+      return res.json({recap:recaps[0]??null,recaps});
     }catch{return res.sendStatus(503);}
   });
   router.post("/history-revoke",(req,res,next)=>req.is("application/json")?next():res.sendStatus(415),

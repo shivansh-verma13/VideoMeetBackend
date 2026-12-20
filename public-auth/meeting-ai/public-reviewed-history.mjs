@@ -9,9 +9,10 @@ const pair=(xs,a)=>Array.isArray(xs)&&xs.length===2&&new Set(xs).size===2&&xs.ev
 const readOpts={maxTimeMS:2000,readPreference:"primary"};
 const writeOpts={writeConcern:{w:"majority",wtimeoutMS:2000}};
 
-export function createPublicReviewedHistory({enabled=false,collection,tenantId="public-videomeet",now=Date.now,retentionMs=DAY}={}){
+export function createPublicReviewedHistory({enabled=false,collection,tenantId="public-videomeet",now=Date.now,retentionMs=DAY,
+  insertReviewedRow=row=>collection.insertOne(row,writeOpts)}={}){
   if(enabled!==true)return null;
-  if(!id(tenantId)||typeof now!=="function"||!Number.isSafeInteger(retentionMs)||retentionMs<1||retentionMs>DAY||
+  if(!id(tenantId)||typeof now!=="function"||typeof insertReviewedRow!=="function"||!Number.isSafeInteger(retentionMs)||retentionMs<1||retentionMs>DAY||
       !["findOne","find","insertOne","updateOne","createIndex"].every(name=>typeof collection?.[name]==="function"))
     throw TypeError("Public reviewed history is not ready");
   const actorOk=a=>a?.tenantId===tenantId&&id(a.accountId);
@@ -43,7 +44,7 @@ export function createPublicReviewedHistory({enabled=false,collection,tenantId="
       participantIds:[...receipt.participantIds].sort(),expiresAt,purgeAt:new Date(expiresAt),state:"retained",segments};
     row.receiptDigest=createHash("sha256").update(JSON.stringify(row)).digest("hex");
     try{
-      const result=await collection.insertOne(row,writeOpts);
+      const result=await insertReviewedRow(row);
       return result?.acknowledged&&expiresAt>now()?ref(row):null;
     }catch(error){
       if(error?.code!==11000)throw Error("Public reviewed history unavailable");

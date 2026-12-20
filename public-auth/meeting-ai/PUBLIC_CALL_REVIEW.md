@@ -1,28 +1,28 @@
-# Public call AI review
+# Public meeting AI release candidate
 
-The public launcher does not enable this integration. It is mounted only when
-a public pilot with signed Netlify ingress explicitly enables the adapter.
-This candidate accepts speaker-confirmed text only, not audio. The server
-assigns the call, user and citation identity. A participant can withdraw in
-one action; that clears the current evidence, and a new round requires both
-participants to opt in. Hang-up, disconnect and shared relay expiry end live
-access. The transcript buffered here is not a retained meeting record.
+The public call pilot remains independent of meeting AI. Set
+`VIDEOMEET_PUBLIC_MEETING_AI=true` only after the paired hosted rehearsal,
+privacy checks, and free-tier capacity checks pass. If history initialization
+fails, calling remains available and AI stays off. Disable this flag to stop
+new AI sessions without disabling calls.
 
-Paired local verification from `public-auth`, with the frontend branch checked out:
+Captions run in the browser using the pinned Vosk English model. Shared text
+requires both participants to consent and the speaker to confirm each line.
+Both participants must approve the exact displayed revision before hang-up.
+History expires within 24 hours, and either participant can remove it.
+Retrieval builds a request-scoped sparse TF-IDF index from authorized revisions
+and rechecks evidence before quoting. No hosted embedding service or persistent
+vector collection is used.
 
-```sh
-VIDEOMEET_LOCAL_FRONTEND_AI_CLIENT=/path/to/Video-Meet/frontend/webrtc/src/live/public-meeting-ai-client.mjs \
-node --test signaling.test.js netlify-call-tickets.test.js public-call-scope.test.js \
-  public-prep-gateway.test.js meeting-ai/cited-answer-composer.test.mjs
-```
+Notes export additionally requires `VIDEOMEET_PUBLIC_NOTES_EXPORT=true` on
+VideoMeet and `NOTES_PUBLIC_MEETING_EXPORT=true` on Notes. Both services need
+distinct matching `VIDEOMEET_NOTES_PREPARE_KEY` and
+`VIDEOMEET_NOTES_READ_KEY` values in their secret stores. Never commit these
+values. Deploy the Notes backend before its pinned frontend release gate.
+The caller can open their approved recap in Notes, sign in separately, and
+confirm the save. Retries use the same owner and revision receipt.
 
-The paired run uses real HTTP and Socket.IO with test sessions and synthetic
-lines. It does not establish WebRTC media, exercise Netlify's hosted signing,
-or verify a hosted production release. This read-only Q&A cites relevant
-verbatim excerpts; it does not represent vector search, audio transcription,
-a saved recap, or Notes export.
-
-Before launch, wire the live UI and cleared caption runtime, gate shared
-text on this call consent, add the durable owner-authorized recap, retrieval
-and Notes handoff, then verify the full hosted flow with synthetic media.
-Do not reuse fictional service logins or relax private staging controls.
+Keep the flags off until exact-commit CI, hosted two-profile synthetic
+rehearsal, withdrawal and retry checks, and a public smoke test pass. Verify the
+existing free plans cannot incur charges before enabling. Roll back by turning
+off the AI and Notes flags while keeping the calling pilot enabled.

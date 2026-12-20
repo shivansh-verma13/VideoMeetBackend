@@ -12,6 +12,7 @@ import { openPublicPrep } from "./meeting-ai/public-prep-route.mjs";
 import { createPublicCallScope } from "./meeting-ai/public-call-scope.mjs";
 import { openPublicCallRoutes } from "./meeting-ai/public-call-routes.mjs";
 import { openPublicHistory } from "./meeting-ai/public-history-routes.mjs";
+import { createPublicNotesExport } from "./meeting-ai/public-notes-export.mjs";
 
 export function readVideoMeetConfig(env = process.env) {
   const auth = authConfig(env);
@@ -33,7 +34,7 @@ export function readVideoMeetConfig(env = process.env) {
 }
 
 export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy = null } = {}, {
-  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal, netlifyCallPilot, publicMeetingPrep, publicMeetingLive,
+  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal, netlifyCallPilot, publicMeetingPrep, publicMeetingLive, publicNotesEnv,
 } = {}) {
   const root = uiDir === null ? null : realpathSync(uiDir);
   if (root && !statSync(join(root, "index.html")).isFile()) throw new Error("Expected a built VideoMeet UI.");
@@ -99,6 +100,9 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   const publicCallScope=tickets && publicMeetingLive?.enabled===true
     ? createPublicCallScope({getBinding:socket=>directBindings.get(socket), isEligible, history:publicHistory, now}) : null;
 
+  const publicNotes=publicCallScope && publicHistory && publicNotesEnv
+    ? createPublicNotesExport({env:publicNotesEnv,history:publicHistory,sessionUser}) : null;
+
   app.get("/healthz", (_req, res) => res.json({ ok: true }));
   app.use(["/auth", "/videomeet"], (req, res, next) => {
     res.set("Cache-Control", "no-store");
@@ -109,6 +113,8 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     const live=proxied && publicPilot?.isAvailable()===true;
     return res.json({
     mode: auth ? "product" : "sample",
+    ...(live && publicCallScope && publicHistory ? {publicMeetingAI:true} : {}),
+    ...(live && publicNotes ? {notesOrigin:publicNotes.notesOrigin} : {}),
     ...(!proxied && inviteCalls ? { relayMode: "invite-beta" } : live ? {
       relayMode:"public-pilot", signalingOrigin:auth.origin, signalingTransport:"websocket-ticket",
     } : {}),
@@ -133,6 +139,10 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
       verifiedBrowser:req=>trustedProxyOrigins.get(req)===netlifyProxy.origin,now}) : null;
   if(publicPrep)netlifyRoutes.add("POST /meeting-ai/speech/retained-answer");
   const publicHistoryRoutes=publicCallScope&&openPublicHistory(publicHistory,sessionUser);
+  if(publicNotes){
+    netlifyRoutes.add("POST /meeting-ai/history-export");
+    app.use(publicNotes.readRouter);
+  }
   if(publicHistoryRoutes){
     netlifyRoutes.add("GET /meeting-ai/history");
     netlifyRoutes.add("POST /meeting-ai/history-revoke");
@@ -153,6 +163,7 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   app.get("/netlify/videomeet/config", (req, res) => siteConfig(req, res, true));
   app.use("/netlify/auth", users);
   if(publicCallScope)app.use("/netlify/meeting-ai",openPublicCallRoutes(publicCallScope,sessionUser,{allowKeep:Boolean(publicHistory)}));
+  if(publicNotes)app.use("/netlify/meeting-ai",publicNotes.router);
   if(publicHistoryRoutes)app.use("/netlify/meeting-ai",publicHistoryRoutes);
   if(publicPrep)app.use("/netlify/meeting-ai/speech/retained-answer",publicPrep);
   if (tickets) {

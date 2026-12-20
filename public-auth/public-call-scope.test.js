@@ -63,14 +63,14 @@ test("only a deliberate hang-up after both approve the exact revision creates a 
     scope.opened(call,a,b);
     let {roomId}=await scope.read(actor(a));
     for(const p of [a,b]) await scope.consent(actor(p),{roomId,optedIn:true,consentVersion:0});
-    await scope.appendReviewed(actor(a),{roomId,clientLineId:"one",text:"Inez owns the gallery QR sign."});
+    await scope.appendReviewed(actor(a),{roomId,consentVersion:1,clientLineId:"one",text:"Inez owns the gallery QR sign."});
     for(const p of [a,b]){
       const old=await scope.read(actor(p));
       const lease=await scope.keep(actor(p),{roomId,approved:true,keepVersion:old.keepVersion,
         transcriptRevision:scenario==="wrong-version"?2:old.transcriptRevision});
       if(scenario==="wrong-version")assert.equal(lease,null);
     }
-    if(scenario==="later-line")await scope.appendReviewed(actor(a),{roomId,clientLineId:"two",text:"Hold the draft."});
+    if(scenario==="later-line")await scope.appendReviewed(actor(a),{roomId,consentVersion:1,clientLineId:"two",text:"Hold the draft."});
     if(scenario==="cancel")await scope.keep(actor(b),{roomId,approved:false,transcriptRevision:1,keepVersion:1});
     if(scenario==="expired")now=call.expiresAt;
     if(scenario==="revoke")await scope.consent(actor(b),{roomId,optedIn:false,consentVersion:1});
@@ -83,4 +83,27 @@ test("only a deliberate hang-up after both approve the exact revision creates a 
       assert.ok(written[0].approvals.every(x=>x.epoch===written[0].epoch&&x.revision===1));
     }
   }
+});
+
+test("delayed speech from an earlier consent round cannot reappear after renewed consent",async()=>{
+  const {a,b,actor,scope,pause}=fixture();
+  const {roomId}=await scope.read(actor(a));
+  for(const member of [a,b])await scope.consent(actor(member),{roomId,consentVersion:0,optedIn:true});
+  const line={roomId,consentVersion:1,clientLineId:"line",text:"Keep the gallery sign."};
+  assert.ok(await scope.appendReviewed(actor(a),line));
+  assert.deepEqual((await scope.read(actor(a))).sharedLines,(await scope.read(actor(b))).sharedLines);
+  assert.equal((await scope.read(actor(b))).sharedLines[0].text,line.text);
+  let release;
+  pause(new Promise(resolve=>{release=resolve;}));
+  const pending=scope.appendReviewed(actor(a),{...line,clientLineId:"delayed"});
+  await scope.consent(actor(b),{roomId,consentVersion:1,optedIn:false});
+  pause(true);
+  assert.deepEqual((await scope.read(actor(a))).sharedLines,[]);
+  for(const member of [a,b])await scope.consent(actor(member),{roomId,consentVersion:2,optedIn:true});
+  release(true);
+  assert.equal(await pending,null);
+  assert.equal(await scope.appendReviewed(actor(a),line),null);
+  assert.equal(await scope.answer(actor(b),{roomId,consentVersion:1,question:"Gallery sign?"}),null);
+  assert.deepEqual((await scope.read(actor(b))).sharedLines,[]);
+  assert.ok(await scope.appendReviewed(actor(a),{...line,consentVersion:3}));
 });

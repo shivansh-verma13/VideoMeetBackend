@@ -48,3 +48,37 @@ test('disposable Mongo replica set shares exact signup capacity and atomically r
   assert.equal(await b.addSession(randomUUID(),user,time+60000,time,{key,expected}),false);
   await assert.rejects(a.openBetaLedger('fixture'),/Public accounts/);
 });
+
+test('account deletion removes shared history and fences pending retained receipts across clients', {skip:!fixtureUri,timeout:50000},async t=>{
+  assert.match(fixtureUri,/^mongodb:\/\/127\.0\.0\.1:\d+\/\?replicaSet=vmfixture$/);
+  const uri=fixtureUri.replace('/?','/videomeet_public?');
+  const a=await openMongoAuthStore(uri,{mode:'public'});
+  t.after(()=>a.close());
+  const b=await openMongoAuthStore(uri,{mode:'public'});
+  t.after(()=>b.close());
+  const key=randomUUID(),otherKey=randomUUID(),salt=randomBytes(16),expected=randomBytes(64),session=randomUUID();
+  const deleted=await a.signup(key,key,salt,expected);
+  const survivor=await b.signup(otherKey,otherKey,salt,expected);
+  const time=Date.now(),tenantId='public-videomeet';
+  assert.equal(await a.addSession(session,deleted,time+60000,time,{key,expected}),true);
+  const first=await a.openPublicReviewedHistory();
+  const second=await b.openPublicReviewedHistory();
+  const actor={tenantId,accountId:survivor.id};
+  const receipt=()=>{
+    const roomId=randomUUID(),epoch=randomUUID(),participantIds=[deleted.id,survivor.id];
+    return {tenantId,roomId,epoch,participantIds,ownerId:survivor.id,closedAt:Date.now(),revision:1,
+      approvals:participantIds.map(accountId=>({accountId,epoch,revision:1})),
+      segments:[{segmentId:randomUUID(),speakerId:deleted.id,text:'Fictional decision'}]};
+  };
+  const saved=receipt(),pending=receipt();
+  assert.ok(await first.persistClosed(saved));
+  assert.ok(await second.readFinalizedSpeech(actor,saved));
+  const [,removed]=await Promise.all([first.persistClosed(pending),b.deleteAccount(key,deleted.id,expected,session,time)]);
+  assert.equal(removed,true);
+  assert.deepEqual(await first.locateRecentReviewedMeetings(actor),[]);
+  assert.equal(await second.readFinalizedSpeech(actor,saved),null);
+  assert.equal(await second.readOwnerFinalizedSpeech(actor,pending),null);
+  assert.equal(await second.persistClosed(saved),null);
+  assert.equal(await first.persistClosed(pending),null);
+  assert.equal(await first.persistClosed(receipt()),null);
+});

@@ -194,8 +194,8 @@ test("signed Netlify-only consent; cookie-free direct websocket; two-way fiction
     const speech=(i,data)=>fetch(base+"/netlify/meeting-ai/call-speech",{method:"POST",
       headers:{...proxyHeaders,...cookie(i),"Content-Type":"application/json"},
       body:JSON.stringify({roomId:left.roomId,...data})});
-    const line={operation:"confirm",clientLineId:"line-1",text:"Do not send the signed copy before Friday."};
-    const ask={operation:"ask",question:"When should we send the signed copy?"};
+    const line={operation:"confirm",consentVersion:1,clientLineId:"line-1",text:"Do not send the signed copy before Friday."};
+    const ask={operation:"ask",consentVersion:1,question:"When should we send the signed copy?"};
     assert.equal((await speech(2,line)).status,409);
     assert.equal((await speech(0,{...line,speakerId:"fixture-1"})).status,400);
     const saved=await (await speech(0,line)).json();
@@ -222,7 +222,10 @@ test("signed Netlify-only consent; cookie-free direct websocket; two-way fiction
     const fresh=await (await readCall(1)).json();
     assert.equal((await choose(1,{...opt,consentVersion:fresh.consentVersion})).status,200);
     assert.equal(fence.current(),false);
-    const gone=await (await speech(1,ask)).json();
+    assert.equal((await speech(0,line)).status,409);
+    assert.equal((await speech(1,ask)).status,409);
+    const resumed=await (await readCall(1)).json();
+    const gone=await (await speech(1,{...ask,consentVersion:resumed.consentVersion})).json();
     assert.equal(gone.status,"no_answer");
     const current=await runtime.publicCallScope.authorize(actor,left.roomId);
     const ended=on(callee,"callended");caller.emit("endcall",{callId});await ended;

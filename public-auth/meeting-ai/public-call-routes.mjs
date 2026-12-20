@@ -28,13 +28,14 @@ export function openPublicCallRoutes(scope, sessionUser,{allowKeep=false}={}) {
   router.post("/call-speech",authenticate,(req,res,next)=>req.is("application/json")?next():res.sendStatus(415),
     express.json({limit:"4kb",strict:true}),async(req,res)=>{
       const b=req.body;
-      if(!b||Array.isArray(b)||typeof b.roomId!=="string"||!id.test(b.roomId))return res.sendStatus(400);
+      if(!b||Array.isArray(b)||typeof b.roomId!=="string"||!id.test(b.roomId)||
+        !Number.isSafeInteger(b.consentVersion)||b.consentVersion<0)return res.sendStatus(400);
       const keys=Object.keys(b).sort().join(",");
       const actor=res.locals.callActor;
       try{
-        const result=b.operation==="confirm" && keys==="clientLineId,operation,roomId,text"
+        const result=b.operation==="confirm" && keys==="clientLineId,consentVersion,operation,roomId,text"
           ? await scope.appendReviewed(actor,b)
-          : b.operation==="ask" && keys==="operation,question,roomId"
+          : b.operation==="ask" && keys==="consentVersion,operation,question,roomId"
           ? await scope.answer(actor,b) : undefined;
         if(result===undefined)return res.sendStatus(400);
         return result?res.json(result):res.sendStatus(409);
