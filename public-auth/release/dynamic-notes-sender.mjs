@@ -66,7 +66,7 @@ function materialize(data, payload, snapshot){
  */
 export function createDynamicStagingNotesSender({
   env={},receiverApproval,withExactFictionalOwnerRecap,verifyIngress,state,
-  fetcher=globalThis.fetch,now=Date.now,
+  fetcher=globalThis.fetch,now=Date.now,report=()=>{},
 }={}){
   if(env.NOTES_REVIEW_SENDER_ENABLED!=="true")return null;
   const start=now(), expiresAt=Number(env.NOTES_REVIEW_EXPIRES_AT);
@@ -87,6 +87,8 @@ export function createDynamicStagingNotesSender({
       ![withExactFictionalOwnerRecap,verifyIngress,state?.consume,state?.purge,fetcher].every(f=>typeof f==="function"))
     throw Error("Invalid exact private dynamic Notes sender dependencies");
   let reader,mounted=false,closed=false;
+  const reportSafe=code=>{try{report(code);}catch{/* Diagnostics must not affect authorization. */}};
+  const unavailable=code=>{reportSafe(code);return null;};
   const active=()=>!closed&&Number.isSafeInteger(now())&&now()>=start&&now()<expiresAt;
   async function current(payload){
     if(!active()||!valid(payload)||!reader)return null;
@@ -108,29 +110,37 @@ export function createDynamicStagingNotesSender({
     },
     async prepare(owner,proposalId,expectedRecap){
       try{
-        if(!expectedRecap)return null;
+        if(!expectedRecap)return unavailable("prepare_scope_missing");
         const payload={owner,proposalId,recap:scope(expectedRecap)};
         const approved=await current(payload);
-        if(!approved)return null;
-        const time=String(now()), body=JSON.stringify(payload);
+        if(!approved)return unavailable("prepare_approval_unavailable");
+        // The signed outer request carries the exact shorter window. Notes
+        // may be open longer but may not mint a grant that outlives this call.
+        const time=String(now()), body=JSON.stringify({...payload,senderDeadline:approved.expiresAt});
         const target=PREPARE_PATH+"?nonce="+randomUUID()+"&digest="+hash(body);
         const remaining=approved.expiresAt-now();
-        if(!active()||remaining<=0)return null;
+        if(!active()||remaining<=0)return unavailable("prepare_expired");
         const response=await fetcher(NOTES_ORIGIN+target,{method:"POST",redirect:"error",cache:"no-store",
-          signal:AbortSignal.timeout(Math.min(3000,remaining)),headers:{"content-type":"application/json",
+          signal:AbortSignal.timeout(Math.min(7000,remaining)),headers:{"content-type":"application/json",
             "x-notes-proxy-time":time,"x-notes-client-ip":ip,"x-notes-proxy-signature":signature(prepareKey,time,target)},body});
-        if(!active()||!response.ok||response.redirected||
+        if(!active())return unavailable("prepare_expired");
+        if(!response.ok)return unavailable(response.status===403?"prepare_receiver_denied":
+          response.status===404?"prepare_receiver_unavailable":"prepare_receiver_failed");
+        if(response.redirected||
             (response.url&&response.url!==NOTES_ORIGIN+target)||
             !/^application\/json(?:\s*;|$)/i.test(response.headers.get("content-type")??"")||
-            Number(response.headers.get("content-length"))>maxMessage)return null;
+            Number(response.headers.get("content-length"))>maxMessage)return unavailable("prepare_bad_response");
         const bytes=await bounded(response.body);
         const proof=bytes&&JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
         if(!record(proof,["proof","consentUrl","expiresAt"])||typeof proof.proof!=="string"||!/^[-_a-zA-Z0-9]{43}$/.test(proof.proof)||
             proof.consentUrl!==NOTES_ORIGIN+"/export/meeting"||!Number.isSafeInteger(proof.expiresAt)||
-            proof.expiresAt<=now()||proof.expiresAt>approved.expiresAt)return null;
+            proof.expiresAt<=now()||proof.expiresAt>approved.expiresAt)return unavailable("prepare_bad_proof_window");
         const latest=await current(payload);
-        return latest?.digest===approved.digest&&proof.expiresAt>now()&&proof.expiresAt<=latest.expiresAt?proof:null;
-      }catch{return null;}
+        if(latest?.digest!==approved.digest||proof.expiresAt<=now()||proof.expiresAt>latest.expiresAt)
+          return unavailable("prepare_recheck_failed");
+        reportSafe("prepare_ready");
+        return proof;
+      }catch(error){return unavailable(error?.name==="TimeoutError"?"prepare_timeout":"prepare_failed");}
     },
     mountRead(app){
       if(mounted||typeof app?.post!=="function")throw Error("One private read mount required");
@@ -159,8 +169,12 @@ export function createDynamicStagingNotesSender({
           await state.purge(at);
           if(!await state.consume({purpose:"read",nonce:match[1],expiresAt:Number(time)+freshness,now:at}))return res.sendStatus(403);
           const result=await current(payload);
-          return result?.expiresAt>now()&&Math.abs(Number(time)-now())<freshness
-            ?res.json(result.wire):res.sendStatus(404);
+          if(!(result?.expiresAt>now())||Math.abs(Number(time)-now())>=freshness) {
+            reportSafe("read_approval_unavailable");
+            return res.sendStatus(404);
+          }
+          reportSafe("read_ready");
+          return res.json(result.wire);
         }catch{return res.sendStatus(503);}
       });
     },
