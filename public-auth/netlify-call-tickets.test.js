@@ -141,6 +141,16 @@ test("signed Netlify-only consent; cookie-free direct websocket; two-way fiction
   }
   const joined=[a,b].map(c=>on(c,"connect"));a.connect();b.connect();await Promise.all(joined);
   const replay=client(proofs[0]);const replayDenied=on(replay,"connect_error");replay.connect();await replayDenied;
+  const meetingModule=process.env.VIDEOMEET_LOCAL_FRONTEND_AI_CLIENT;
+  const frontendAI=meetingModule?(await import("data:text/javascript;base64,"+
+    (await readFile(meetingModule)).toString("base64"))).createPublicMeetingAIClient:null;
+  const meetingAI=i=>frontendAI?.((path,opts)=>{
+    assert.match(path,/^\/meeting-ai\/(?:call|call-consent)$/);
+    assert.equal(opts.credentials,"same-origin");
+    assert.equal(opts.redirect,"error");
+    assert.equal(opts.cache,"no-store");
+    return fetch(base+"/netlify"+path,{...opts,headers:{...proxyHeaders,...cookie(i),...opts.headers}});
+  },()=>clock);
   const readCall=(i,headers=proxyHeaders)=>fetch(base+"/netlify/meeting-ai/call",{headers:{...headers,...cookie(i)}});
   const choose=(i,data)=>fetch(base+"/netlify/meeting-ai/call-consent",{method:"POST",
     headers:{...proxyHeaders,...cookie(i),"Content-Type":"application/json"},body:JSON.stringify(data)});
@@ -163,6 +173,7 @@ test("signed Netlify-only consent; cookie-free direct websocket; two-way fiction
     assert.deepEqual((await accepted)[0],{callId,signal:{type:"answer"},expiresAt:leaseEnds[0]});
     const [left,right]=await Promise.all([readCall(0),readCall(1)]).then(rs=>Promise.all(rs.map(r=>r.json())));
     assert.equal(left.roomId,right.roomId);
+    if(frontendAI)assert.deepEqual(await meetingAI(0).read(),left);
     assert.notEqual(left.roomId,callId);
     if(priorRoom)assert.notEqual(left.roomId,priorRoom);
     assert.equal(left.expiresAt,leaseEnds[0]);
@@ -176,7 +187,8 @@ test("signed Netlify-only consent; cookie-free direct websocket; two-way fiction
     if(priorRoom)assert.equal((await choose(0,{...opt,roomId:priorRoom})).status,409);
     assert.equal((await choose(0,{...opt,accountId:"fixture-1"})).status,400);
     assert.equal((await choose(2,opt)).status,409);
-    assert.equal((await choose(0,opt)).status,200);
+    if(frontendAI)assert.equal((await meetingAI(0).consent(left,true)).optedIn,true);
+    else assert.equal((await choose(0,opt)).status,200);
     assert.equal(await runtime.publicCallScope.authorize(actor,left.roomId),null);
     assert.equal((await choose(1,opt)).status,200);
     const fence=await runtime.publicCallScope.authorize(actor,left.roomId);
@@ -191,6 +203,7 @@ test("signed Netlify-only consent; cookie-free direct websocket; two-way fiction
     const ended=on(callee,"callended");caller.emit("endcall",{callId});await ended;
     assert.equal(current.current(),false);
     assert.equal((await readCall(0)).status,404);
+    if(frontendAI)assert.equal(await meetingAI(0).read(),null);
     priorRoom=left.roomId;
   }
   await call(a,b,"fixture1");await call(b,a,"fixture2");
