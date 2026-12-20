@@ -9,6 +9,9 @@ import { CALL_BROWSER_ORIGIN, createNetlifyCallTickets, isDirectNetlifyWebSocket
 import { registerCallSignaling } from "./signaling.js";
 import { openPublicPrep } from "./meeting-ai/public-prep-route.mjs";
 
+import { createPublicCallScope } from "./meeting-ai/public-call-scope.mjs";
+import { openPublicCallRoutes } from "./meeting-ai/public-call-routes.mjs";
+
 export function readVideoMeetConfig(env = process.env) {
   const auth = authConfig(env);
   if (env.VIDEOMEET_AUTH_ENABLED === "true" && (!auth || !(auth.dbPath || auth.mongoUri))) {
@@ -29,7 +32,7 @@ export function readVideoMeetConfig(env = process.env) {
 }
 
 export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy = null } = {}, {
-  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal, netlifyCallPilot, publicMeetingPrep,
+  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal, netlifyCallPilot, publicMeetingPrep, publicMeetingLive,
 } = {}) {
   const root = uiDir === null ? null : realpathSync(uiDir);
   if (root && !statSync(join(root, "index.html")).isFile()) throw new Error("Expected a built VideoMeet UI.");
@@ -90,6 +93,10 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     return Boolean(socket.connected && socket.data.userId && user?.id === socket.data.userId && await canSignal(user));
   };
 
+  // Explicit injection only: the production launcher still leaves this off.
+  const publicCallScope=tickets && publicMeetingLive?.enabled===true
+    ? createPublicCallScope({getBinding:socket=>directBindings.get(socket), isEligible, now}) : null;
+
   app.get("/healthz", (_req, res) => res.json({ ok: true }));
   app.use(["/auth", "/videomeet"], (req, res, next) => {
     res.set("Cache-Control", "no-store");
@@ -123,6 +130,10 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     ? openPublicPrep(publicMeetingPrep,{sessionUser,
       verifiedBrowser:req=>trustedProxyOrigins.get(req)===netlifyProxy.origin,now}) : null;
   if(publicPrep)netlifyRoutes.add("POST /meeting-ai/speech/retained-answer");
+  if(publicCallScope){
+    netlifyRoutes.add("GET /meeting-ai/call");
+    netlifyRoutes.add("POST /meeting-ai/call-consent");
+  }
   app.use("/netlify", (req, res, next) => {
     res.set("Cache-Control", "no-store").vary("Origin");
     if (!netlifyProxy || !netlifyRoutes.has(req.method + " " + req.path)) return res.sendStatus(404);
@@ -132,6 +143,7 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   });
   app.get("/netlify/videomeet/config", (req, res) => siteConfig(req, res, true));
   app.use("/netlify/auth", users);
+  if(publicCallScope)app.use("/netlify/meeting-ai",openPublicCallRoutes(publicCallScope,sessionUser));
   if(publicPrep)app.use("/netlify/meeting-ai/speech/retained-answer",publicPrep);
   if (tickets) {
     app.post("/netlify/videomeet/relay", async (req,res) => {
@@ -206,7 +218,7 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     });
   });
   registerCallSignaling(io, {
-    isEligible, now,
+    isEligible, now, onCallAccepted:publicCallScope?.opened, onCallClosed:publicCallScope?.closed,
     getSharedDeadline(caller, callee) {
       const from = directBindings.get(caller);
       const to = directBindings.get(callee);
@@ -230,5 +242,6 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     clearInterval(sweep);
     storeClosed = Promise.resolve(users.close());
   });
-  return { app, server, io, async close() { await io.close(); await storeClosed; } };
+  return { app, server, io, ...(publicCallScope && {publicCallScope}), async close() { await io.close(); await storeClosed; } };
 }
+
