@@ -75,7 +75,8 @@ test("signed Netlify-only consent; cookie-free direct websocket; two-way fiction
   assert.equal(await configureNetlifyBatonPilot({env:{},config:cfg,authStore}),null);
   await assert.rejects(configureNetlifyBatonPilot({env,config:{auth:cfg.auth},authStore}),/canonical/);
   const netlifyCallPilot=await configureNetlifyBatonPilot({env,config:cfg,authStore,now:()=>clock});
-  const runtime=createVideoMeetServer(cfg,{authStore,netlifyCallPilot,publicMeetingLive:{enabled:true},sessionSweepMs:20,now:()=>clock});
+  const runtime=createVideoMeetServer(cfg,{authStore,netlifyCallPilot,publicMeetingLive:{enabled:true,
+    rehearsalIds:new Set(["fixture-0","fixture-1"])},sessionSweepMs:20,now:()=>clock});
   runtime.server.listen(port,"127.0.0.1");await once(runtime.server,"listening");
   t.after(async()=>{for(const client of socketClients)client.disconnect();await runtime.close();});
   const part=x=>Buffer.from(JSON.stringify(x)).toString("base64url");
@@ -179,14 +180,14 @@ test("signed Netlify-only consent; cookie-free direct websocket; two-way fiction
     assert.equal(left.expiresAt,leaseEnds[0]);
     assert.equal(left.optedIn,false);
     assert.equal(left.bothOptedIn,false);
-    assert.equal((await readCall(2)).status,404);
+    assert.equal((await readCall(2)).status,401);
     const otherSession=await fetch(base+"/netlify/meeting-ai/call",{headers:{...proxyHeaders,
       Cookie:"__Host-videomeet_session="+altToken}});
     assert.equal(otherSession.status,404);
     const opt={roomId:left.roomId,optedIn:true,consentVersion:left.consentVersion};
     if(priorRoom)assert.equal((await choose(0,{...opt,roomId:priorRoom})).status,409);
     assert.equal((await choose(0,{...opt,accountId:"fixture-1"})).status,400);
-    assert.equal((await choose(2,opt)).status,409);
+    assert.equal((await choose(2,opt)).status,401);
     if(frontendAI)assert.equal((await meetingAI(0).consent(left,true)).optedIn,true);
     else assert.equal((await choose(0,opt)).status,200);
     assert.equal(await runtime.publicCallScope.authorize(actor,left.roomId),null);
@@ -196,7 +197,7 @@ test("signed Netlify-only consent; cookie-free direct websocket; two-way fiction
       body:JSON.stringify({roomId:left.roomId,...data})});
     const line={operation:"confirm",consentVersion:1,clientLineId:"line-1",text:"Do not send the signed copy before Friday."};
     const ask={operation:"ask",consentVersion:1,question:"When should we send the signed copy?"};
-    assert.equal((await speech(2,line)).status,409);
+    assert.equal((await speech(2,line)).status,401);
     assert.equal((await speech(0,{...line,speakerId:"fixture-1"})).status,400);
     const saved=await (await speech(0,line)).json();
     assert.equal(typeof saved.segmentId,"string");
