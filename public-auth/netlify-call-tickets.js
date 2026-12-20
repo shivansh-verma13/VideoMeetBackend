@@ -5,7 +5,7 @@ const TTL_MS=20_000;
 const cookieName="__Host-videomeet_session=";
 const digest=value=>createHash("sha256").update(value).digest("hex");
 
-function sessionId(req) {
+export function netlifyCallSessionKey(req) {
   const values=(req.headers.cookie??"").split(";").map(v=>v.trim())
     .filter(v=>v.startsWith(cookieName)).map(v=>v.slice(cookieName.length));
   return values.length === 1 && /^[a-f0-9]{64}$/.test(values[0]) ? digest(values[0]) : null;
@@ -24,7 +24,7 @@ export function createNetlifyCallTickets({store, session, canSignal, now=Date.no
   return {
     valid,
     async mint(req) {
-      const key=sessionId(req);
+      const key=netlifyCallSessionKey(req);
       if (!key) return {status:401,code:"sign_in_required"};
       try {
         const user=await session(key,now());
@@ -76,3 +76,4 @@ export function isDirectNetlifyWebSocket(req,upstreamHost) {
     return [...q.keys()].length===2 && q.get("EIO")==="4" && q.get("transport")==="websocket";
   } catch { return false; }
 }
+

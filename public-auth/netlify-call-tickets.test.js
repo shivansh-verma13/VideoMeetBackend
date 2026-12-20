@@ -72,18 +72,10 @@ test("signed Netlify-only consent; cookie-free direct websocket; two-way fiction
     VIDEOMEET_PUBLIC_RELAY_BATON_APPROVED_PUBLIC_NOCARD:"true",VIDEOMEET_PUBLIC_RELAY_ACTIVE_CUTOFF_VERIFIED:"true",
     VIDEOMEET_PUBLIC_RELAY_BATON_SNAPSHOT:JSON.stringify({project,plan:"FREE",limitBytes:100_000_000_000,usedBytes:1000,observedAt:clock}),
   };
-  if (process.env.VIDEOMEET_TEST_PROVIDER_CAPPED==="1") {
-    delete env.VIDEOMEET_PUBLIC_RELAY_BATON_SNAPSHOT;
-    Object.assign(env,{
-      VIDEOMEET_PUBLIC_RELAY_BATON_MODE:"provider-capped",
-      VIDEOMEET_PUBLIC_RELAY_BATON_NO_CHARGE_HARD_CAP_VERIFIED:"true",
-      VIDEOMEET_PUBLIC_RELAY_BATON_VERIFIED_UNTIL:new Date(clock+12*60_000).toISOString(),
-    });
-  }
   assert.equal(await configureNetlifyBatonPilot({env:{},config:cfg,authStore}),null);
   await assert.rejects(configureNetlifyBatonPilot({env,config:{auth:cfg.auth},authStore}),/canonical/);
   const netlifyCallPilot=await configureNetlifyBatonPilot({env,config:cfg,authStore,now:()=>clock});
-  const runtime=createVideoMeetServer(cfg,{authStore,netlifyCallPilot,sessionSweepMs:20,now:()=>clock});
+  const runtime=createVideoMeetServer(cfg,{authStore,netlifyCallPilot,publicMeetingLive:{enabled:true},sessionSweepMs:20,now:()=>clock});
   runtime.server.listen(port,"127.0.0.1");await once(runtime.server,"listening");
   t.after(async()=>{for(const client of socketClients)client.disconnect();await runtime.close();});
   const part=x=>Buffer.from(JSON.stringify(x)).toString("base64url");
@@ -96,6 +88,7 @@ test("signed Netlify-only consent; cookie-free direct websocket; two-way fiction
   const post=(path,headers)=>fetch(base+"/netlify/videomeet/"+path,{method:"POST",headers});
   const config=await (await fetch(base+"/netlify/videomeet/config",{headers:proxyHeaders})).json();
   assert.equal(config.callMode,"public-pilot");assert.equal(config.signupEnabled,true);
+  assert.equal(config.meetingAI,undefined);
   assert.equal((await post("socket-ticket",{...proxyHeaders,...consent})).status,401);
   assert.equal((await post("socket-ticket",{...cookie(0),...consent})).status,403);
   assert.equal((await post("socket-ticket",{...proxyHeaders,...cookie(0)})).status,403);
@@ -148,17 +141,98 @@ test("signed Netlify-only consent; cookie-free direct websocket; two-way fiction
   }
   const joined=[a,b].map(c=>on(c,"connect"));a.connect();b.connect();await Promise.all(joined);
   const replay=client(proofs[0]);const replayDenied=on(replay,"connect_error");replay.connect();await replayDenied;
+  const meetingModule=process.env.VIDEOMEET_LOCAL_FRONTEND_AI_CLIENT;
+  const frontendAI=meetingModule?(await import("data:text/javascript;base64,"+
+    (await readFile(meetingModule)).toString("base64"))).createPublicMeetingAIClient:null;
+  const meetingAI=i=>frontendAI?.((path,opts)=>{
+    assert.match(path,/^\/meeting-ai\/(?:call|call-consent|call-speech)$/);
+    assert.equal(opts.credentials,"same-origin");
+    assert.equal(opts.redirect,"error");
+    assert.equal(opts.cache,"no-store");
+    return fetch(base+"/netlify"+path,{...opts,headers:{...proxyHeaders,...cookie(i),...opts.headers}});
+  },()=>clock);
+  const readCall=(i,headers=proxyHeaders)=>fetch(base+"/netlify/meeting-ai/call",{headers:{...headers,...cookie(i)}});
+  const choose=(i,data)=>fetch(base+"/netlify/meeting-ai/call-consent",{method:"POST",
+    headers:{...proxyHeaders,...cookie(i),"Content-Type":"application/json"},body:JSON.stringify(data)});
+  assert.equal((await readCall(0,{})).status,403);
+  assert.equal((await readCall(0)).status,404);
+  const actor={accountId:"fixture-0",sessionKey:hash(tokens[0])};
+  const altToken="d".repeat(64);
+  sessions.set(hash(altToken),{id:"fixture-0",username:"fictional-0"});
+  let priorRoom;
   async function call(caller,callee,callId){
     const offered=on(callee,"calluser");
     const ok=await caller.timeout(1500).emitWithAck("calluser",{userToCall:callee.id,signalData:{type:"offer"},callId,
       expiresAt:leaseEnds[1]+1000});
     assert.deepEqual(ok,{ok:true,expiresAt:leaseEnds[0]});
     const [notice]=await offered;
+    assert.equal((await readCall(0)).status,404);
     assert.equal(notice.callId,callId);assert.equal(notice.expiresAt,leaseEnds[0]);
     const accepted=on(caller,"callaccepted");
     callee.emit("answercall",{callId,signal:{type:"answer"},expiresAt:leaseEnds[1]+2000});
     assert.deepEqual((await accepted)[0],{callId,signal:{type:"answer"},expiresAt:leaseEnds[0]});
+    const [left,right]=await Promise.all([readCall(0),readCall(1)]).then(rs=>Promise.all(rs.map(r=>r.json())));
+    assert.equal(left.roomId,right.roomId);
+    if(frontendAI)assert.deepEqual(await meetingAI(0).read(),left);
+    assert.notEqual(left.roomId,callId);
+    if(priorRoom)assert.notEqual(left.roomId,priorRoom);
+    assert.equal(left.expiresAt,leaseEnds[0]);
+    assert.equal(left.optedIn,false);
+    assert.equal(left.bothOptedIn,false);
+    assert.equal((await readCall(2)).status,404);
+    const otherSession=await fetch(base+"/netlify/meeting-ai/call",{headers:{...proxyHeaders,
+      Cookie:"__Host-videomeet_session="+altToken}});
+    assert.equal(otherSession.status,404);
+    const opt={roomId:left.roomId,optedIn:true,consentVersion:left.consentVersion};
+    if(priorRoom)assert.equal((await choose(0,{...opt,roomId:priorRoom})).status,409);
+    assert.equal((await choose(0,{...opt,accountId:"fixture-1"})).status,400);
+    assert.equal((await choose(2,opt)).status,409);
+    if(frontendAI)assert.equal((await meetingAI(0).consent(left,true)).optedIn,true);
+    else assert.equal((await choose(0,opt)).status,200);
+    assert.equal(await runtime.publicCallScope.authorize(actor,left.roomId),null);
+    assert.equal((await choose(1,opt)).status,200);
+    const speech=(i,data)=>fetch(base+"/netlify/meeting-ai/call-speech",{method:"POST",
+      headers:{...proxyHeaders,...cookie(i),"Content-Type":"application/json"},
+      body:JSON.stringify({roomId:left.roomId,...data})});
+    const line={operation:"confirm",consentVersion:1,clientLineId:"line-1",text:"Do not send the signed copy before Friday."};
+    const ask={operation:"ask",consentVersion:1,question:"When should we send the signed copy?"};
+    assert.equal((await speech(2,line)).status,409);
+    assert.equal((await speech(0,{...line,speakerId:"fixture-1"})).status,400);
+    const saved=await (await speech(0,line)).json();
+    assert.equal(typeof saved.segmentId,"string");
+    assert.deepEqual(await (await speech(0,line)).json(),saved);
+    assert.equal((await speech(0,{...line,text:"Send it on Monday."})).status,409);
+    if(frontendAI){
+      const a=meetingAI(0), b=meetingAI(1);
+      const [aState,bState]=await Promise.all([a.read(),b.read()]);
+      assert.deepEqual(await a.confirmLine(aState,line.clientLineId,line.text),saved);
+      assert.equal((await b.ask(bState,ask.question)).evidence[0].ref.segmentId,saved.segmentId);
+    }
+    const cited=await (await speech(1,ask)).json();
+    assert.equal(cited.body[0].text,line.text);
+    assert.equal(cited.evidence[0].ref.segmentId,saved.segmentId);
+    const fence=await runtime.publicCallScope.authorize(actor,left.roomId);
+    assert.equal(fence.current(),true);
+    assert.equal((await choose(1,{...opt,optedIn:false})).status,200);
+    assert.equal(fence.current(),false);
+    assert.equal((await choose(1,opt)).status,409);
+    const resetHost=await (await readCall(0)).json();
+    assert.equal(resetHost.optedIn,false);
+    assert.equal((await choose(0,{...opt,consentVersion:resetHost.consentVersion})).status,200);
+    const fresh=await (await readCall(1)).json();
+    assert.equal((await choose(1,{...opt,consentVersion:fresh.consentVersion})).status,200);
+    assert.equal(fence.current(),false);
+    assert.equal((await speech(0,line)).status,409);
+    assert.equal((await speech(1,ask)).status,409);
+    const resumed=await (await readCall(1)).json();
+    const gone=await (await speech(1,{...ask,consentVersion:resumed.consentVersion})).json();
+    assert.equal(gone.status,"no_answer");
+    const current=await runtime.publicCallScope.authorize(actor,left.roomId);
     const ended=on(callee,"callended");caller.emit("endcall",{callId});await ended;
+    assert.equal(current.current(),false);
+    assert.equal((await readCall(0)).status,404);
+    if(frontendAI)assert.equal(await meetingAI(0).read(),null);
+    priorRoom=left.roomId;
   }
   await call(a,b,"fixture1");await call(b,a,"fixture2");
   const cut=on(a,"disconnect");sessions.delete(hash(tokens[0]));await cut;

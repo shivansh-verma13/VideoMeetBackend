@@ -34,6 +34,7 @@ export async function openMongoAuthStore(uri, {mode = "staging"} = {}) {
     const sessions = db.collection("sessions");
     const attempts = db.collection("attempts");
     const guards = db.collection("auth_guards");
+    const reviewedHistory = db.collection("public_reviewed_history");
     await accounts.createIndex({ id: 1 }, { unique: true });
     await sessions.createIndex({ expires: 1 }, { expireAfterSeconds: 0 });
     await sessions.createIndex({ id: 1 });
@@ -48,6 +49,22 @@ export async function openMongoAuthStore(uri, {mode = "staging"} = {}) {
     const sessionFilter = (key, now) => ({ _id: key, expires: { $gt: new Date(now) } });
 
     return {
+      async openPublicReviewedHistory({now=Date.now,retentionMs}={}) {
+        if (mode!=="public") throw Error("Only public accounts can retain public reviewed history.");
+        const {createPublicReviewedHistory}=await import("./meeting-ai/public-reviewed-history.mjs");
+        const history=createPublicReviewedHistory({enabled:true,collection:reviewedHistory,now,retentionMs,
+          insertReviewedRow:row=>transaction(async opts=>{
+            // A write to each existing account serializes retained receipts with deletion.
+            for (const participantId of row.participantIds) {
+              const touched=await accounts.updateOne({id:participantId},{$inc:{meetingHistoryWrites:1}},opts);
+              if (!touched.matchedCount) return null;
+            }
+            return reviewedHistory.insertOne(row,opts);
+          }),
+        });
+        await history.ensureIndexes();
+        return history;
+      },
       async openPublicRelayLedger(id) {
         if (mode!=="public") throw Error("Only public account storage can manage the public relay budget.");
         const {openRelayLedger}=await import("./relay-ledger.js");
@@ -141,6 +158,7 @@ export async function openMongoAuthStore(uri, {mode = "staging"} = {}) {
           if (!active.matchedCount) return false;
           const removed = await accounts.deleteOne({_id:key,id:userId,expected},opts);
           if (!removed.deletedCount) return false;
+          await reviewedHistory.deleteMany({tenantId:"public-videomeet",participantIds:userId},opts);
           await sessions.deleteMany({id:userId},opts);
           return true;
         });

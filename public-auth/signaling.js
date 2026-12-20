@@ -1,22 +1,26 @@
 export function registerCallSignaling(io, {
-  isEligible = () => true, getSharedDeadline = () => undefined, now = Date.now, offerTimeoutMs = 65_000,
+  isEligible = () => true, getSharedDeadline = () => undefined, now = Date.now, offerTimeoutMs = 65_000, onCallAccepted, onCallClosed,
 } = {}) {
   const bySocket = new Map();
 
-  function finish(call, reason) {
+  function finish(call, reason, disposition) {
     if (bySocket.get(call.caller) !== call || bySocket.get(call.callee) !== call) return;
     clearTimeout(call.offerTimer);
     clearTimeout(call.deadlineTimer);
     bySocket.delete(call.caller);
     bySocket.delete(call.callee);
+    try { onCallClosed?.(call, disposition); } catch { /* Optional AI must not interrupt a call. */ }
     const payload = { callId: call.id, ...(reason && { reason }) };
     io.to(call.caller).emit("callended", payload);
     io.to(call.callee).emit("callended", payload);
   }
 
-  function end(socket, callId) {
+  function end(socket, callId, deliberate = false) {
     const call = bySocket.get(socket.id);
-    if (call && call.id === callId) finish(call, expired(call) ? "expired" : undefined);
+    if (call && call.id === callId) {
+      const didExpire=expired(call);
+      finish(call, didExpire ? "expired" : undefined, deliberate && !didExpire && call.answered ? "hangup" : undefined);
+    }
   }
 
   const expired = call => call.expiresAt !== undefined && call.expiresAt <= now();
@@ -33,7 +37,7 @@ export function registerCallSignaling(io, {
   io.on("connection", (socket) => {
     socket.emit("me", socket.id);
     socket.on("disconnect", () => end(socket, bySocket.get(socket.id)?.id));
-    socket.on("endcall", (data) => end(socket, data?.callId));
+    socket.on("endcall", (data) => end(socket, data?.callId, data?.disposition==="hangup"));
 
     socket.on("calluser", async (data, ack) => {
       const { userToCall, signalData, name, callId } = data ?? {};
@@ -73,9 +77,11 @@ export function registerCallSignaling(io, {
       if (expired(call)) { finish(call, "expired"); return; }
       call.answered = true;
       clearTimeout(call.offerTimer);
+      try { onCallAccepted?.(call, io.sockets.sockets.get(call.caller), socket); } catch { /* Keep calling available. */ }
       io.to(call.caller).emit("callaccepted", {
         callId: call.id, signal: data.signal, ...(call.expiresAt !== undefined && { expiresAt: call.expiresAt }),
       });
     });
   });
 }
+
