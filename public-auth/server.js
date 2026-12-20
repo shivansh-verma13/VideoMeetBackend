@@ -134,7 +134,8 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     ...(aiVisible ? {publicMeetingAI:true} : {}),
     ...(aiVisible && publicMeetingLive.semantic ? {semanticSearchModel:publicMeetingLive.semantic.model} : {}),
     ...(aiVisible ? {retainedVectorSearchBackend:atlasStatus==="ready"?"mongodb-atlas":"local",
-      atlasVectorSearchStatus:atlasStatus||"unavailable"} : {}),
+      atlasVectorSearchStatus:atlasStatus||"unavailable",
+      atlasVectorProbe:publicHistory.atlas?.probeStatus()||"unavailable"} : {}),
     ...(aiVisible && publicNotes ? {notesOrigin:publicNotes.notesOrigin} : {}),
     ...(!proxied && inviteCalls ? { relayMode: "invite-beta" } : live ? {
       relayMode:"public-pilot", signalingOrigin:auth.origin, signalingTransport:"websocket-ticket",
