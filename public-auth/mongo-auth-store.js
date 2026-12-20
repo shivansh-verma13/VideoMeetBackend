@@ -35,6 +35,7 @@ export async function openMongoAuthStore(uri, {mode = "staging"} = {}) {
     const attempts = db.collection("attempts");
     const guards = db.collection("auth_guards");
     const reviewedHistory = db.collection("public_reviewed_history");
+    const reviewedVectors = db.collection("public_reviewed_vectors");
     await accounts.createIndex({ id: 1 }, { unique: true });
     await sessions.createIndex({ expires: 1 }, { expireAfterSeconds: 0 });
     await sessions.createIndex({ id: 1 });
@@ -49,9 +50,21 @@ export async function openMongoAuthStore(uri, {mode = "staging"} = {}) {
     const sessionFilter = (key, now) => ({ _id: key, expires: { $gt: new Date(now) } });
 
     return {
-      async openPublicReviewedHistory({now=Date.now,retentionMs}={}) {
+      async openPublicReviewedHistory({now=Date.now,retentionMs,semantic}={}) {
         if (mode!=="public") throw Error("Only public accounts can retain public reviewed history.");
         const {createPublicReviewedHistory}=await import("./meeting-ai/public-reviewed-history.mjs");
+        let atlas;
+        if(semantic) {
+          try {
+            const {createAtlasReviewedVectors}=await import("./meeting-ai/atlas-reviewed-vectors.mjs");
+            const candidate=createAtlasReviewedVectors({collection:reviewedVectors,historyCollection:reviewedHistory,
+              semantic,transaction,now});
+            await candidate.ensure();
+            atlas=candidate;
+          } catch {
+            console.warn("Atlas vector index unavailable. Using bounded local semantic retrieval.");
+          }
+        }
         const history=createPublicReviewedHistory({enabled:true,collection:reviewedHistory,now,retentionMs,
           insertReviewedRow:row=>transaction(async opts=>{
             // A write to each existing account serializes retained receipts with deletion.
@@ -59,11 +72,19 @@ export async function openMongoAuthStore(uri, {mode = "staging"} = {}) {
               const touched=await accounts.updateOne({id:participantId},{$inc:{meetingHistoryWrites:1}},opts);
               if (!touched.matchedCount) return null;
             }
-            return reviewedHistory.insertOne(row,opts);
+            const inserted=await reviewedHistory.insertOne(atlas?{...row,vectorVersion:1}:row,opts);
+            if(atlas)await atlas.write(row,opts);
+            return inserted;
+          }),
+          revokeRow:(filter,update)=>transaction(async opts=>{
+            const result=await reviewedHistory.updateOne(filter,update,opts);
+            if(result.matchedCount)await reviewedVectors.deleteMany({tenantId:filter.tenantId,
+              roomId:filter.roomId,epoch:filter.epoch},opts);
+            return result;
           }),
         });
         await history.ensureIndexes();
-        return history;
+        return Object.freeze({...history,atlas});
       },
       async openPublicRelayLedger(id) {
         if (mode!=="public") throw Error("Only public account storage can manage the public relay budget.");
@@ -159,6 +180,7 @@ export async function openMongoAuthStore(uri, {mode = "staging"} = {}) {
           const removed = await accounts.deleteOne({_id:key,id:userId,expected},opts);
           if (!removed.deletedCount) return false;
           await reviewedHistory.deleteMany({tenantId:"public-videomeet",participantIds:userId},opts);
+          await reviewedVectors.deleteMany({tenantId:"public-videomeet",participantIds:userId},opts);
           await sessions.deleteMany({id:userId},opts);
           return true;
         });

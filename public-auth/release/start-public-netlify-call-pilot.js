@@ -20,7 +20,6 @@ try {
           throw Error("Invalid rehearsal accounts.");
         rehearsalIds=new Set(ids);
       }
-      const history=await authStore.openPublicReviewedHistory();
       let semantic;
       if (env.VIDEOMEET_SENTENCE_SEARCH !== "false") {
         try {
@@ -30,6 +29,7 @@ try {
           console.warn("Sentence model unavailable. Using confirmed lexical search.");
         }
       }
+      const history=await authStore.openPublicReviewedHistory({semantic});
       publicMeetingLive={enabled:true,history,rehearsalIds,semantic};
       publicMeetingPrep={enabled:true,tenantId:"public-videomeet",ledger:history,semantic,available:()=>true};
     } catch {

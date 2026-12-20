@@ -53,5 +53,5 @@ export async function loadSentenceSearch() {
     }
     return {cosine, rank};
   }
-  return {query, model:"potion-base-2M", revision, dimension:width};
+  return {query, embed:text=>Array.from(encode(text)), model:"potion-base-2M", revision, dimension:width};
 }

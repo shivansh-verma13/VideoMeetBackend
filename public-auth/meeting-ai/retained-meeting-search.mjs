@@ -46,7 +46,17 @@ export function createRetainedMeetingSearch(ledger,{hybrid,semantic}={}){
       // this request. There is no cross-request cache or derived database.
       const documents=await authorizedDocuments(actor,meetingIds);
       const lex=lexicalCandidates(documents,query);
-      const vector=semanticQuery ? await semanticQuery.rank(documents) : createLocalReviewedVectorIndex(documents).search(query);
+      let vector;
+      if(ledger.atlas&&semantic?.embed) {
+        try {
+          const selected=meetingIds.map(id=>scopes.get(id)).filter(Boolean);
+          vector=await ledger.atlas.search(actor,{scopes:selected,vector:semantic.embed(query)});
+        } catch {
+          // Search indexes build asynchronously and may be temporarily unavailable.
+          // The same scoped, freshly read documents remain the fallback.
+        }
+      }
+      vector??=semanticQuery ? await semanticQuery.rank(documents) : createLocalReviewedVectorIndex(documents).search(query);
       const fused=new Map();
       for(const [rows,weight] of [[lex,1],[vector,semanticQuery ? 1 : .65]]){
         for(const [rank,hit] of rows.entries()){
