@@ -71,6 +71,7 @@ export async function openPrivateReviewedHostedStage({env,evidence,assetConfig,c
       if(Number(env.NOTES_REVIEW_EXPIRES_AT)>ingress.endsAt)throw Error("Notes review exceeds approved staging window");
       sender=createDynamicStagingNotesSender({env,receiverApproval:notes?.receiverApproval,state:notes?.state,
         withExactFictionalOwnerRecap:bridge.withExactFictionalOwnerRecap,verifyIngress:ingress.serverRead,now,
+        report:code=>console.info("Private Notes handoff:",code),
         ...(notes?.fetcher && {fetcher:notes.fetcher})});
     }
     const routes=createReviewedSpeechRoutes({admission,sessionUser,ledger,verifiedCallConsent:bridge,
