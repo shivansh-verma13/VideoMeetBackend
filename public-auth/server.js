@@ -133,6 +133,7 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   if(publicCallScope){
     netlifyRoutes.add("GET /meeting-ai/call");
     netlifyRoutes.add("POST /meeting-ai/call-consent");
+    netlifyRoutes.add("POST /meeting-ai/call-speech");
   }
   app.use("/netlify", (req, res, next) => {
     res.set("Cache-Control", "no-store").vary("Origin");

@@ -25,6 +25,21 @@ export function openPublicCallRoutes(scope, sessionUser) {
       const scopeState=await scope.consent(res.locals.callActor,body);
       return scopeState ? res.json(scopeState) : res.sendStatus(409);
     });
+  router.post("/call-speech",authenticate,(req,res,next)=>req.is("application/json")?next():res.sendStatus(415),
+    express.json({limit:"4kb",strict:true}),async(req,res)=>{
+      const b=req.body;
+      if(!b||Array.isArray(b)||typeof b.roomId!=="string"||!id.test(b.roomId))return res.sendStatus(400);
+      const keys=Object.keys(b).sort().join(",");
+      const actor=res.locals.callActor;
+      try{
+        const result=b.operation==="confirm" && keys==="clientLineId,operation,roomId,text"
+          ? await scope.appendReviewed(actor,b)
+          : b.operation==="ask" && keys==="operation,question,roomId"
+          ? await scope.answer(actor,b) : undefined;
+        if(result===undefined)return res.sendStatus(400);
+        return result?res.json(result):res.sendStatus(409);
+      }catch{return res.sendStatus(503);}
+    });
   router.use((error,_req,res,_next)=>res.sendStatus(error.status===413?413:400));
   return router;
 }

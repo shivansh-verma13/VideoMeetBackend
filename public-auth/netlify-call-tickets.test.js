@@ -145,7 +145,7 @@ test("signed Netlify-only consent; cookie-free direct websocket; two-way fiction
   const frontendAI=meetingModule?(await import("data:text/javascript;base64,"+
     (await readFile(meetingModule)).toString("base64"))).createPublicMeetingAIClient:null;
   const meetingAI=i=>frontendAI?.((path,opts)=>{
-    assert.match(path,/^\/meeting-ai\/(?:call|call-consent)$/);
+    assert.match(path,/^\/meeting-ai\/(?:call|call-consent|call-speech)$/);
     assert.equal(opts.credentials,"same-origin");
     assert.equal(opts.redirect,"error");
     assert.equal(opts.cache,"no-store");
@@ -191,14 +191,39 @@ test("signed Netlify-only consent; cookie-free direct websocket; two-way fiction
     else assert.equal((await choose(0,opt)).status,200);
     assert.equal(await runtime.publicCallScope.authorize(actor,left.roomId),null);
     assert.equal((await choose(1,opt)).status,200);
+    const speech=(i,data)=>fetch(base+"/netlify/meeting-ai/call-speech",{method:"POST",
+      headers:{...proxyHeaders,...cookie(i),"Content-Type":"application/json"},
+      body:JSON.stringify({roomId:left.roomId,...data})});
+    const line={operation:"confirm",clientLineId:"line-1",text:"Do not send the signed copy before Friday."};
+    const ask={operation:"ask",question:"When should we send the signed copy?"};
+    assert.equal((await speech(2,line)).status,409);
+    assert.equal((await speech(0,{...line,speakerId:"fixture-1"})).status,400);
+    const saved=await (await speech(0,line)).json();
+    assert.equal(typeof saved.segmentId,"string");
+    assert.deepEqual(await (await speech(0,line)).json(),saved);
+    assert.equal((await speech(0,{...line,text:"Send it on Monday."})).status,409);
+    if(frontendAI){
+      const a=meetingAI(0), b=meetingAI(1);
+      const [aState,bState]=await Promise.all([a.read(),b.read()]);
+      assert.deepEqual(await a.confirmLine(aState,line.clientLineId,line.text),saved);
+      assert.equal((await b.ask(bState,ask.question)).evidence[0].ref.segmentId,saved.segmentId);
+    }
+    const cited=await (await speech(1,ask)).json();
+    assert.equal(cited.body[0].text,line.text);
+    assert.equal(cited.evidence[0].ref.segmentId,saved.segmentId);
     const fence=await runtime.publicCallScope.authorize(actor,left.roomId);
     assert.equal(fence.current(),true);
     assert.equal((await choose(1,{...opt,optedIn:false})).status,200);
     assert.equal(fence.current(),false);
     assert.equal((await choose(1,opt)).status,409);
+    const resetHost=await (await readCall(0)).json();
+    assert.equal(resetHost.optedIn,false);
+    assert.equal((await choose(0,{...opt,consentVersion:resetHost.consentVersion})).status,200);
     const fresh=await (await readCall(1)).json();
     assert.equal((await choose(1,{...opt,consentVersion:fresh.consentVersion})).status,200);
     assert.equal(fence.current(),false);
+    const gone=await (await speech(1,ask)).json();
+    assert.equal(gone.status,"no_answer");
     const current=await runtime.publicCallScope.authorize(actor,left.roomId);
     const ended=on(callee,"callended");caller.emit("endcall",{callId});await ended;
     assert.equal(current.current(),false);

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { createSpeechCitedAnswer } from "./speech-cited-answer.mjs";
 
 // In-memory live scope follows the signaling process. It never authorizes
-// retained reads or holds audio/transcript content. Restart fails closed.
+// retained reads or handles raw audio. Restart fails closed.
 export function createPublicCallScope({getBinding, isEligible, now=Date.now}) {
   const byAccount=new Map(), byRoom=new Map(), byCall=new WeakMap();
   const bindingFor=socket=>{
@@ -13,7 +14,7 @@ export function createPublicCallScope({getBinding, isEligible, now=Date.now}) {
     if (!a || !b || a.userId===b.userId || !caller.connected || !callee.connected ||
         !Number.isSafeInteger(call.expiresAt) || call.expiresAt<=now() ||
         byAccount.has(a.userId) || byAccount.has(b.userId)) return;
-    const room={id:randomUUID(), expiresAt:call.expiresAt, revision:0, peers:[
+    const room={id:randomUUID(), expiresAt:call.expiresAt, revision:0, transcriptRevision:0, epoch:randomUUID(), lines:[], peers:[
       {socket:caller, userId:a.userId, sessionKey:a.sessionKey, optedIn:false, version:0},
       {socket:callee, userId:b.userId, sessionKey:b.sessionKey, optedIn:false, version:0},
     ]};
@@ -26,6 +27,7 @@ export function createPublicCallScope({getBinding, isEligible, now=Date.now}) {
     if (!room) return;
     byCall.delete(call);
     byRoom.delete(room.id);
+    room.lines.length=0;
     for (const p of room.peers) if(byAccount.get(p.userId)===room) byAccount.delete(p.userId);
   }
   function current(room) {
@@ -55,7 +57,14 @@ export function createPublicCallScope({getBinding, isEligible, now=Date.now}) {
     // Withdraw immediately after the signed HTTP session is authenticated;
     // another participant's unavailable session must not block withdrawal.
     if (optedIn && (!await eligible(room) || p.version!==consentVersion)) return null;
-    if (!optedIn || !p.optedIn) {p.version++;room.revision++;p.optedIn=optedIn;}
+    if (!optedIn) {
+      room.revision++;
+      room.epoch=randomUUID();
+      room.lines.length=0;
+      room.transcriptRevision=0;
+      // Both peers must opt in again on a fresh transcript after withdrawal.
+      for(const member of room.peers){member.version++;member.optedIn=false;}
+    } else if(!p.optedIn) {p.version++;room.revision++;p.optedIn=true;}
     return state(room,p);
   }
   // A consumer must carry this revision into its write fence; authorizing once
@@ -67,6 +76,33 @@ export function createPublicCallScope({getBinding, isEligible, now=Date.now}) {
     return Object.freeze({roomId,revision,expiresAt:room.expiresAt,
       current:()=>Boolean(peer(room,actor)) && room.revision===revision && room.peers.every(p=>p.optedIn)});
   }
-  return {opened,closed,read,consent,authorize};
+  async function appendReviewed(actor,{roomId,clientLineId,text}) {
+    if (typeof clientLineId!=="string" || !/^[A-Za-z0-9_-]{1,80}$/.test(clientLineId) ||
+        typeof text!=="string" || !text.trim() || text.length>1000) return null;
+    const fence=await authorize(actor,roomId), room=byRoom.get(roomId);
+    if(!fence?.current())return null;
+    const previous=room.lines.find(x=>x.speakerId===actor.accountId&&x.clientLineId===clientLineId);
+    if(previous)return previous.text===text.trim()?{segmentId:previous.segmentId,revision:previous.revision}:null;
+    if(room.lines.length>=80)return null;
+    const segmentId=randomUUID(), revision=++room.transcriptRevision;
+    room.lines.push({segmentId,revision,clientLineId,speakerId:actor.accountId,text:text.trim()});
+    return {segmentId,revision};
+  }
+  async function answer(actor,{roomId,question}) {
+    if(typeof question!=="string" || !question.trim() || question.length>250)return null;
+    const fence=await authorize(actor,roomId), room=byRoom.get(roomId);
+    if(!fence?.current())return null;
+    const epoch=room.epoch, revision=room.transcriptRevision;
+    // Never send raw candidates to a model or construct a quote from a client-supplied identity.
+    const compose=createSpeechCitedAnswer({readRevision(principal,ref){
+      if(!fence.current()||principal.accountId!==actor.accountId||ref.epoch!==epoch||
+        ref.roomId!==roomId||ref.revision!==revision)return null;
+      return {segments:room.lines.filter(line=>line.revision<=revision)};
+    }});
+    const result=await compose({accountId:actor.accountId,tenantId:"public-videomeet"},
+      {roomId,epoch,revision},question.trim());
+    return await eligible(room) && fence.current()?result:null;
+  }
+  return {opened,closed,read,consent,authorize,appendReviewed,answer};
 }
 
