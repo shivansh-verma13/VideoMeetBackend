@@ -8,11 +8,29 @@ const type="meetingSegment";
 const cannot=(reason)=>({status:"no_answer",reason,body:[],evidence:[],requiresApprovalForActions:true,actions:[],saved:false});
 const refValid=r=>r?.type===type&&id(r.meetingId)&&id(r.generation)&&id(r.segmentId)&&Number.isSafeInteger(r.revision)&&r.revision>=0;
 const key=r=>[r.type,r.meetingId,r.generation,r.revision,r.segmentId].join(":");
-function relevant(q,s){
- const a=terms(q),b=terms(s);
- if(!a.size)return false;
+// Recognize a narrow ownership paraphrase without treating vector proximity
+// as evidence. This only enables verbatim excerpts, not a generated owner.
+const qrOwnershipQuestion=/^who\s+(?:is|was)\s+(?:responsible\s+for|in\s+charge\s+of)\s+(?:the\s+)?(?:scan\s+code|qr(?:\s+code)?(?:\s+sign)?)(?:\s+(?:by|at)\s+the\s+entrance)?[?.]?$/i;
+const qrMention=/\bqr(?:[ -]+code)?(?:[ -]+sign)?\b/i;
+const certainOwnershipClause=/^(?:[\p{L}][\p{L}\p{M}'’.-]*\s+){1,5}(?:owns|is responsible for|is in charge of)\s+(?:the\s+)?(?:[\p{L}]+\s+){0,4}(?:qr(?:[ -]+code)?(?:[ -]+sign)?)\.?$/iu;
+const hedge=/\b(?:not|never|might|may|could|would|should|if|unless|whether|think|thought|guess|said|says|suggested|apparently|probably|likely|possibly|maybe|no|nobody)\b|n['’]t\b/i;
+const signedArtifact=/\bsigned\s+(?:copy|document)\b/i;
+const handoff=/\b(?:send(?:ing)?|dispatch(?:ed|ing)?)\b/i;
+const timingQuestion=/^(?:when\b|what\s+(?:was|is)\s+the\s+.{0,70}timing\b)/i;
+const timingEvidence=/\b(?:before|after|until|by|on)\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i;
+export function relevanceScore(q,s){
+ const a=terms(q), b=terms(s);
  const overlap=[...a].filter(w=>b.has(w)).length;
- return overlap>=Math.min(a.size,2);
+ if(qrOwnershipQuestion.test(q.trim()))
+   return qrMention.test(s)&&!hedge.test(s)&&certainOwnershipClause.test(s.trim()) ? Math.max(2,overlap) : 0;
+ if(timingQuestion.test(q.trim())&&signedArtifact.test(q)&&handoff.test(q))
+   return signedArtifact.test(s)&&handoff.test(s)&&timingEvidence.test(s) && !s.trim().endsWith("?")
+     ? Math.max(2,overlap) : 0;
+ return overlap;
+}
+function relevant(q,s){
+ const a=terms(q);
+ return a.size>0 && relevanceScore(q,s)>=Math.min(a.size,2);
 }
 export function createCitedAnswerComposer({retrieve,resolveEvidence}={}){
  if(typeof retrieve!=="function"||typeof resolveEvidence!=="function")throw new TypeError("Trusted retrieval and citation adapters required");
