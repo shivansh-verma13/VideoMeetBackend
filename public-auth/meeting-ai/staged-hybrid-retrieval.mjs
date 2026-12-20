@@ -2,7 +2,7 @@ const id=v=>typeof v==="string"&&/^[A-Za-z0-9_-]{1,128}$/.test(v);
 const valid=r=>r?.type==="meetingSegment"&&id(r.meetingId)&&id(r.generation)&&id(r.segmentId)&&Number.isSafeInteger(r.revision)&&r.revision>=0;
 const key=r=>JSON.stringify([r.meetingId,r.generation,r.revision,r.segmentId]);
 
-export function createStagedHybridRetrieval({lexical,vector,embedLocal,maySearch,resolveEvidence,dimension=384,vectorEnabled=false}){
+export function createStagedHybridRetrieval({lexical,vector,embedLocal,maySearch,resolveEvidence,dimension=384,vectorEnabled=false,vectorRequired=false}){
  if(![lexical,maySearch,resolveEvidence].every(fn=>typeof fn==="function")||
    (vectorEnabled&&![vector,embedLocal].every(fn=>typeof fn==="function"))||
    !Number.isSafeInteger(dimension)||dimension<1||dimension>8192)throw Error("Hybrid retrieval unavailable");
@@ -21,8 +21,9 @@ export function createStagedHybridRetrieval({lexical,vector,embedLocal,maySearch
     const embedding=await embedLocal(query);
     if(!Array.isArray(embedding)||embedding.length!==dimension||!embedding.every(Number.isFinite)||!embedding.some(v=>v!==0))throw Error("Invalid embedding");
     const rows=await vector(scope,{meetingIds:[...allowed],vector:embedding});
-    if(Array.isArray(rows))vec=rows;
-   }catch{/* Vector outage can fall back to the same scoped lexical path. */}
+    if(!Array.isArray(rows))throw Error("Invalid vector candidates");
+    vec=rows;
+   }catch{if(vectorRequired)throw Error("Scoped vector search unavailable");}
   }
   const fused=new Map();
   for(const [rows,weight] of [[lex,1],[vec,.65]]){
