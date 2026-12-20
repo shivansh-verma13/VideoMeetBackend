@@ -195,6 +195,14 @@ export function createConsentLedger(collection, { now = Date.now } = {}) {
     return {tenantId:row.tenantId,roomId,epoch,revision,expiresAt:row.expiresAt};
   }
 
+  async function locateRecentReviewedMeetings(principal,limit) {
+    if (!id(principal?.tenantId)||!id(principal?.accountId)||!Number.isSafeInteger(limit)||
+        limit<1||limit>6) return [];
+    const rows=await collection.listReviewedMeetingScopes({accountId:principal.accountId,now:now(),limit});
+    return rows.slice(0,limit).filter(row=>row.tenantId===principal.tenantId &&
+      validRequest(principal,row.roomId,row.epoch,row.revision));
+  }
+
   async function locateLatestFictionalRecap(accountId) {
     if (!id(accountId) || typeof collection.findLatestFictionalRecap!=="function") return null;
     const row=await collection.findLatestFictionalRecap({accountId,now:now()});
@@ -224,5 +232,5 @@ export function createConsentLedger(collection, { now = Date.now } = {}) {
     return { revision, segments: state.snapshot.segments.map(segment => ({ ...segment })) };
   }
 
-  return { setRoom, setConsent, authorize, readConsent, ingest, appendSpeech, readRevision, allowPostCallRecap, finishForPostCallRecap, readFinalizedSpeech, locateFictionalRecap, ...(typeof collection.findLatestFictionalRecap==="function" && {locateLatestFictionalRecap}), withdrawPostCallRecap };
+  return { setRoom, setConsent, authorize, readConsent, ingest, appendSpeech, readRevision, allowPostCallRecap, finishForPostCallRecap, readFinalizedSpeech, locateFictionalRecap, ...(typeof collection.findLatestFictionalRecap==="function" && {locateLatestFictionalRecap}), ...(typeof collection.listReviewedMeetingScopes==="function" && {locateRecentReviewedMeetings}), withdrawPostCallRecap };
 }
