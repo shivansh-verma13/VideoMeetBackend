@@ -2,7 +2,7 @@ import express from "express";
 import {netlifyCallSessionKey} from "../netlify-call-tickets.js";
 
 const id=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-export function openPublicCallRoutes(scope, sessionUser) {
+export function openPublicCallRoutes(scope, sessionUser,{allowKeep=false}={}) {
   const router=express.Router();
   const authenticate=async(req,res,next)=>{
     res.set("Cache-Control","no-store");
@@ -39,6 +39,15 @@ export function openPublicCallRoutes(scope, sessionUser) {
         if(result===undefined)return res.sendStatus(400);
         return result?res.json(result):res.sendStatus(409);
       }catch{return res.sendStatus(503);}
+    });
+  if(allowKeep)router.post("/call-keep",authenticate,(req,res,next)=>req.is("application/json")?next():res.sendStatus(415),
+    express.json({limit:"1kb",strict:true}),async(req,res)=>{
+      const b=req.body;
+      if(!b||Array.isArray(b)||Object.keys(b).sort().join(",")!=="approved,keepVersion,roomId,transcriptRevision"||
+        typeof b.roomId!=="string"||!id.test(b.roomId)||typeof b.approved!=="boolean"||
+        !Number.isSafeInteger(b.transcriptRevision)||b.transcriptRevision<1||!Number.isSafeInteger(b.keepVersion)||b.keepVersion<0)return res.sendStatus(400);
+      const state=await scope.keep(res.locals.callActor,b);
+      return state?res.json(state):res.sendStatus(409);
     });
   router.use((error,_req,res,_next)=>res.sendStatus(error.status===413?413:400));
   return router;

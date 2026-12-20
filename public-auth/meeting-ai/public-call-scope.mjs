@@ -3,7 +3,7 @@ import { createSpeechCitedAnswer } from "./speech-cited-answer.mjs";
 
 // In-memory live scope follows the signaling process. It never authorizes
 // retained reads or handles raw audio. Restart fails closed.
-export function createPublicCallScope({getBinding, isEligible, now=Date.now}) {
+export function createPublicCallScope({getBinding, isEligible, history, now=Date.now}) {
   const byAccount=new Map(), byRoom=new Map(), byCall=new WeakMap();
   const bindingFor=socket=>{
     const b=socket && getBinding(socket);
@@ -18,17 +18,33 @@ export function createPublicCallScope({getBinding, isEligible, now=Date.now}) {
       {socket:caller, userId:a.userId, sessionKey:a.sessionKey, optedIn:false, version:0},
       {socket:callee, userId:b.userId, sessionKey:b.sessionKey, optedIn:false, version:0},
     ]};
+    room.approvals=new Map();
+    for(const p of room.peers)p.keepVersion=0;
     byCall.set(call,room);
     byRoom.set(room.id,room);
     for (const p of room.peers) byAccount.set(p.userId,room);
   }
-  function closed(call) {
+  function closed(call,disposition) {
     const room=byCall.get(call);
     if (!room) return;
+    const keep=disposition==="hangup" && typeof history?.persistClosed==="function" && current(room) &&
+      room.lines.length>0 && room.peers.every(p=>p.optedIn && room.approvals.get(p.userId)===room.transcriptRevision);
+    const receipt=keep ? {tenantId:"public-videomeet",roomId:room.id,epoch:room.epoch,
+      revision:room.transcriptRevision,ownerId:room.peers[0].userId,closedAt:now(),
+      participantIds:room.peers.map(p=>p.userId),approvals:room.peers.map(p=>({accountId:p.userId,
+        epoch:room.epoch,revision:room.transcriptRevision})),
+      segments:room.lines.map(({segmentId,speakerId,text})=>({segmentId,speakerId,text})),
+    } : null;
     byCall.delete(call);
     byRoom.delete(room.id);
     room.lines.length=0;
+    room.approvals.clear();
     for (const p of room.peers) if(byAccount.get(p.userId)===room) byAccount.delete(p.userId);
+    // Ordinary call teardown does not depend on history. Recheck both signed
+    // sessions before submitting a finalized receipt created at deliberate hang-up.
+    if(receipt) return Promise.all(room.peers.map(p=>isEligible(p.socket)))
+      .then(checks=>checks.every(ok=>ok===true)?history.persistClosed(receipt):null)
+      .catch(()=>null);
   }
   function current(room) {
     return room && byRoom.get(room.id)===room && room.expiresAt>now() &&
@@ -41,7 +57,10 @@ export function createPublicCallScope({getBinding, isEligible, now=Date.now}) {
     return current(room) && room.peers.find(p=>p.userId===actor?.accountId && p.sessionKey===actor.sessionKey);
   }
   const state=(room,p)=>({roomId:room.id,expiresAt:room.expiresAt,
-    optedIn:p.optedIn,consentVersion:p.version,bothOptedIn:room.peers.every(x=>x.optedIn)});
+    optedIn:p.optedIn,consentVersion:p.version,bothOptedIn:room.peers.every(x=>x.optedIn),
+    ...(history&&{transcriptRevision:room.transcriptRevision,
+      keepVersion:p.keepVersion,keepApproved:room.approvals.get(p.userId)===room.transcriptRevision,
+      bothKeepApproved:room.peers.every(x=>room.approvals.get(x.userId)===room.transcriptRevision)})});
   async function eligible(room) {
     try {return (await Promise.all(room.peers.map(p=>isEligible(p.socket)))).every(x=>x===true) && current(room);}
     catch {return false;}
@@ -62,8 +81,9 @@ export function createPublicCallScope({getBinding, isEligible, now=Date.now}) {
       room.epoch=randomUUID();
       room.lines.length=0;
       room.transcriptRevision=0;
+      room.approvals.clear();
       // Both peers must opt in again on a fresh transcript after withdrawal.
-      for(const member of room.peers){member.version++;member.optedIn=false;}
+      for(const member of room.peers){member.version++;member.keepVersion++;member.optedIn=false;}
     } else if(!p.optedIn) {p.version++;room.revision++;p.optedIn=true;}
     return state(room,p);
   }
@@ -85,6 +105,7 @@ export function createPublicCallScope({getBinding, isEligible, now=Date.now}) {
     if(previous)return previous.text===text.trim()?{segmentId:previous.segmentId,revision:previous.revision}:null;
     if(room.lines.length>=80)return null;
     const segmentId=randomUUID(), revision=++room.transcriptRevision;
+    room.approvals.clear();
     room.lines.push({segmentId,revision,clientLineId,speakerId:actor.accountId,text:text.trim()});
     return {segmentId,revision};
   }
@@ -103,6 +124,19 @@ export function createPublicCallScope({getBinding, isEligible, now=Date.now}) {
       {roomId,epoch,revision},question.trim());
     return await eligible(room) && fence.current()?result:null;
   }
-  return {opened,closed,read,consent,authorize,appendReviewed,answer};
+  async function keep(actor,{roomId,approved,transcriptRevision,keepVersion}){
+    if(typeof history?.persistClosed!=="function"||typeof approved!=="boolean"||
+       !Number.isSafeInteger(transcriptRevision)||transcriptRevision<1)return null;
+    const room=byRoom.get(roomId), p=peer(room,actor);
+    if(!p||!Number.isSafeInteger(keepVersion)||keepVersion<0)return null;
+    if(approved){
+      const fence=await authorize(actor,roomId);
+      if(!fence?.current()||room.transcriptRevision!==transcriptRevision||p.keepVersion!==keepVersion)return null;
+      room.approvals.set(p.userId,transcriptRevision);
+    }else room.approvals.delete(p.userId);
+    p.keepVersion++;
+    return state(room,p);
+  }
+  return {opened,closed,read,consent,authorize,appendReviewed,answer,keep};
 }
 

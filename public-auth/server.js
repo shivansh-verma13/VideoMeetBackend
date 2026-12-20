@@ -11,6 +11,7 @@ import { openPublicPrep } from "./meeting-ai/public-prep-route.mjs";
 
 import { createPublicCallScope } from "./meeting-ai/public-call-scope.mjs";
 import { openPublicCallRoutes } from "./meeting-ai/public-call-routes.mjs";
+import { openPublicHistory } from "./meeting-ai/public-history-routes.mjs";
 
 export function readVideoMeetConfig(env = process.env) {
   const auth = authConfig(env);
@@ -94,8 +95,9 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   };
 
   // Explicit injection only: the production launcher still leaves this off.
+  const publicHistory=typeof publicMeetingLive?.history?.persistClosed==="function" ? publicMeetingLive.history : null;
   const publicCallScope=tickets && publicMeetingLive?.enabled===true
-    ? createPublicCallScope({getBinding:socket=>directBindings.get(socket), isEligible, now}) : null;
+    ? createPublicCallScope({getBinding:socket=>directBindings.get(socket), isEligible, history:publicHistory, now}) : null;
 
   app.get("/healthz", (_req, res) => res.json({ ok: true }));
   app.use(["/auth", "/videomeet"], (req, res, next) => {
@@ -130,10 +132,16 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     ? openPublicPrep(publicMeetingPrep,{sessionUser,
       verifiedBrowser:req=>trustedProxyOrigins.get(req)===netlifyProxy.origin,now}) : null;
   if(publicPrep)netlifyRoutes.add("POST /meeting-ai/speech/retained-answer");
+  const publicHistoryRoutes=publicCallScope&&openPublicHistory(publicHistory,sessionUser);
+  if(publicHistoryRoutes){
+    netlifyRoutes.add("GET /meeting-ai/history");
+    netlifyRoutes.add("POST /meeting-ai/history-revoke");
+  }
   if(publicCallScope){
     netlifyRoutes.add("GET /meeting-ai/call");
     netlifyRoutes.add("POST /meeting-ai/call-consent");
     netlifyRoutes.add("POST /meeting-ai/call-speech");
+    if(publicHistory)netlifyRoutes.add("POST /meeting-ai/call-keep");
   }
   app.use("/netlify", (req, res, next) => {
     res.set("Cache-Control", "no-store").vary("Origin");
@@ -144,7 +152,8 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   });
   app.get("/netlify/videomeet/config", (req, res) => siteConfig(req, res, true));
   app.use("/netlify/auth", users);
-  if(publicCallScope)app.use("/netlify/meeting-ai",openPublicCallRoutes(publicCallScope,sessionUser));
+  if(publicCallScope)app.use("/netlify/meeting-ai",openPublicCallRoutes(publicCallScope,sessionUser,{allowKeep:Boolean(publicHistory)}));
+  if(publicHistoryRoutes)app.use("/netlify/meeting-ai",publicHistoryRoutes);
   if(publicPrep)app.use("/netlify/meeting-ai/speech/retained-answer",publicPrep);
   if (tickets) {
     app.post("/netlify/videomeet/relay", async (req,res) => {
