@@ -7,13 +7,23 @@ import express from "express";
 // and responses are no-store. Same-origin enforcement is done by the server-wide
 // middleware that already guards "/meeting-ai"; for defence in depth pass
 // `sameOrigin(req)=>boolean` and any request that fails it gets 403.
+// `allowed(accountId)=>boolean` hides every route (404) from other accounts, and
+// `writesPerMinute` limits each account's POSTs, counted in memory.
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const isUuid = v => typeof v === "string" && uuid.test(v);
 
-export function openRecapRoutes(recaps, sessionUser, { sameOrigin } = {}) {
+export function openRecapRoutes(recaps, sessionUser, { sameOrigin, allowed, writesPerMinute, now = Date.now } = {}) {
   if (!recaps || !["list", "get", "edit", "approve"].every(k => typeof recaps[k] === "function") || typeof sessionUser !== "function") return null;
   const router = express.Router();
   const tenantId = "public-videomeet";
+  const writes = new Map();
+  const overLimit = accountId => {
+    const at = now();
+    if (writes.size >= 1000) for (const [id, w] of writes) if (w.until <= at) writes.delete(id);
+    let window = writes.get(accountId);
+    if (!window || window.until <= at) writes.set(accountId, window = { until: at + 60_000, count: 0 });
+    return ++window.count > writesPerMinute;
+  };
 
   const guard = async (req, res, next) => {
     res.set("Cache-Control", "no-store");
@@ -21,6 +31,8 @@ export function openRecapRoutes(recaps, sessionUser, { sameOrigin } = {}) {
       if (typeof sameOrigin === "function" && !sameOrigin(req)) return res.sendStatus(403);
       const u = await sessionUser(req);
       if (!u?.id) return res.sendStatus(401);
+      if (typeof allowed === "function" && !allowed(u.id)) return res.sendStatus(404);
+      if (writesPerMinute && req.method === "POST" && overLimit(u.id)) return res.sendStatus(429);
       res.locals.recapActor = { tenantId, accountId: u.id };
       next();
     } catch { res.sendStatus(503); }

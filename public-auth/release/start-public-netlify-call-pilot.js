@@ -30,7 +30,12 @@ try {
         }
       }
       const history=await authStore.openPublicReviewedHistory({semantic});
-      publicMeetingLive={enabled:true,history,rehearsalIds,semantic};
+      let recaps;
+      if (config.features && config.features.recapDrafts !== "off") {
+        try { recaps=await authStore.openPublicRecapDrafts({history}); }
+        catch { console.warn("Recap drafts unavailable. Calls and saved history remain available."); }
+      }
+      publicMeetingLive={enabled:true,history,rehearsalIds,semantic,recaps};
       publicMeetingPrep={enabled:true,tenantId:"public-videomeet",ledger:history,semantic,available:()=>true};
     } catch {
       console.warn("Public meeting AI unavailable. Existing calling remains available.");

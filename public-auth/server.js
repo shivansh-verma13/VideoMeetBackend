@@ -15,6 +15,7 @@ import { openPublicCallRoutes } from "./meeting-ai/public-call-routes.mjs";
 import { openPublicHistory } from "./meeting-ai/public-history-routes.mjs";
 import { createPublicNotesExport } from "./meeting-ai/public-notes-export.mjs";
 import { openRecapRoutes } from "./meeting-ai/recap-routes.mjs";
+import { FEATURES_OFF, featureAllows, readFeatureSwitches } from "./feature-switches.js";
 import { assertLocalAuth, assertNotHosted, createLocalMeetingAI, readLocalMeetingAI, requireLoopbackListener } from "./meeting-ai/local-meeting-ai.mjs";
 
 export function readVideoMeetConfig(env = process.env) {
@@ -31,6 +32,8 @@ export function readVideoMeetConfig(env = process.env) {
     // Loopback calls between two browsers on one computer need no STUN server.
     ...(auth && !auth.secure && env.VIDEOMEET_LOCAL_ICE === "none" && { localIceDisabled: true }),
   };
+  const features = readFeatureSwitches(env);
+  if (features.recapDrafts !== "off" || features.callLinks !== "off") base.features = features;
   try {
     const netlifyProxy = readNetlifyProxyConfig(env, auth);
     return netlifyProxy ? { ...base, netlifyProxy } : base;
@@ -41,7 +44,7 @@ export function readVideoMeetConfig(env = process.env) {
   }
 }
 
-export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy = null, localMeetingAI = false, localIceDisabled = false } = {}, {
+export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy = null, localMeetingAI = false, localIceDisabled = false, features = FEATURES_OFF } = {}, {
   now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal, netlifyCallPilot, publicMeetingPrep, publicMeetingLive, publicNotesEnv, semanticSearch,
 } = {}) {
   if (localMeetingAI) {
@@ -140,6 +143,14 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   const publicNotes=publicCallScope && publicHistory && publicNotesEnv
     ? createPublicNotesExport({env:publicNotesEnv,history:publicHistory,sessionUser:aiSessionUser}) : null;
 
+  // Recap drafts on a host need the saved-lines routes, a draft store and the switch.
+  // Local mode always has them and ignores the switch.
+  const hostedRecaps=!localAI && publicCallScope && publicHistory && features.recapDrafts!=="off"
+    ? meetingLive.recaps : null;
+  const recapAllowed=id=>featureAllows(features,"recapDrafts",id);
+  const recapRoutes=localAI ? openRecapRoutes(localAI.recaps,sessionUser)
+    : hostedRecaps ? openRecapRoutes(hostedRecaps,aiSessionUser,{allowed:recapAllowed,writesPerMinute:60,now}) : null;
+
   app.get("/healthz", (_req, res) => res.json({ ok: true }));
   app.use(["/auth", "/videomeet"], (req, res, next) => {
     res.set("Cache-Control", "no-store");
@@ -157,6 +168,9 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     const aiVisible=live && publicCallScope && publicHistory && (!rehearsalIds || Boolean(await aiSessionUser(req)));
     const atlasStatus=aiVisible&&publicHistory.atlas
       ? await publicHistory.atlas.status().catch(()=>"unavailable") : publicHistory?.atlasFailure;
+    // In testers mode only a signed-in tester is told about drafts.
+    const recapsVisible=aiVisible && hostedRecaps && (features.recapDrafts==="on" ||
+      recapAllowed((await aiSessionUser(req))?.id));
     return res.json({
     mode: auth ? "product" : "sample",
     ...(aiVisible ? {publicMeetingAI:true} : {}),
@@ -165,6 +179,7 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
       atlasVectorSearchStatus:atlasStatus||"unavailable",
       atlasVectorProbe:publicHistory.atlas?.probeStatus()||"unavailable"} : {}),
     ...(aiVisible && publicNotes ? {notesOrigin:publicNotes.notesOrigin} : {}),
+    ...(recapsVisible ? {recapDraftsEnabled:true} : {}),
     ...(!proxied && inviteCalls ? { relayMode: "invite-beta" } : live ? {
       relayMode:"public-pilot", signalingOrigin:auth.origin, signalingTransport:"websocket-ticket",
     } : {}),
@@ -210,10 +225,17 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     netlifyRoutes.add("POST /meeting-ai/call-speech");
     if(publicHistory)netlifyRoutes.add("POST /meeting-ai/call-keep");
   }
+  if(hostedRecaps&&recapRoutes){
+    netlifyRoutes.add("GET /meeting-ai/recaps");
+    netlifyRoutes.add("GET /meeting-ai/recap");
+    netlifyRoutes.add("POST /meeting-ai/recap-edit");
+    netlifyRoutes.add("POST /meeting-ai/recap-approve");
+  }
   app.use("/netlify", (req, res, next) => {
     res.set("Cache-Control", "no-store").vary("Origin");
     if (!netlifyProxy || !netlifyRoutes.has(req.method + " " + req.path)) return res.sendStatus(404);
     if (!isVerifiedNetlifyRequest(req, netlifyProxy, now)) return res.sendStatus(403);
+    trustedProxyOrigins.set(req, netlifyProxy.origin);
     if(rehearsalIds && req.path.startsWith("/meeting-ai/")){
       res.set("X-VideoMeet-Rehearsal-Route","1");
       return sessionUser(req).then(user=>{
@@ -221,7 +243,6 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
         next();
       });
     }
-    trustedProxyOrigins.set(req, netlifyProxy.origin);
     next();
   });
   app.get("/netlify/videomeet/config", (req, res) => siteConfig(req, res, true));
@@ -232,7 +253,7 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   if(publicNotes)app.use(aiPath,publicNotes.router);
   if(publicHistoryRoutes)app.use(aiPath,publicHistoryRoutes);
   if(publicPrep)app.use(aiPath+"/speech/retained-answer",publicPrep);
-  if(localAI)app.use(aiPath,openRecapRoutes(localAI.recaps,sessionUser));
+  if(recapRoutes)app.use(aiPath,recapRoutes);
   if (tickets) {
     app.post("/netlify/videomeet/relay", async (req,res) => {
       try {

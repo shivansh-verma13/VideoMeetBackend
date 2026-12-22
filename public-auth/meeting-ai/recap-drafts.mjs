@@ -55,10 +55,13 @@ export function buildSummary(count) {
     "Built from lines you both confirmed. Check it before approving.";
 }
 
-export function createRecapDrafts({ history, collection, tenantId = "public-videomeet", now = Date.now, retentionMs = DAY } = {}) {
+// `insertDraft` lets a shared database tie the insert to the kept lines still existing; it
+// returns null when they no longer do.
+export function createRecapDrafts({ history, collection, tenantId = "public-videomeet", now = Date.now, retentionMs = DAY,
+  insertDraft = draft => collection.insertOne(draft) } = {}) {
   if (!history || !["locateRecentReviewedMeetings", "readFinalizedSpeech"].every(k => typeof history[k] === "function") ||
     !["findOne", "insertOne", "updateOne", "deleteOne", "deleteMany", "createIndex"].every(k => typeof collection?.[k] === "function") ||
-    typeof now !== "function" || !SAFE_ID(tenantId)) throw TypeError("Recap drafts are not ready");
+    typeof now !== "function" || typeof insertDraft !== "function" || !SAFE_ID(tenantId)) throw TypeError("Recap drafts are not ready");
 
   const actorOk = a => a?.tenantId === tenantId && SAFE_ID(a.accountId);
   const scopeOk = s => SAFE_ID(s?.roomId) && SAFE_ID(s.epoch);
@@ -115,7 +118,7 @@ export function createRecapDrafts({ history, collection, tenantId = "public-vide
       items, generator: GENERATOR, createdAt: t, updatedAt: t, expiresAt: lines.expiresAt, purgeAt: new Date(lines.expiresAt)
     };
     try {
-      const r = await collection.insertOne(draft);
+      const r = await insertDraft(draft);
       if (r?.acknowledged !== true) return null;
     } catch (error) {
       if (error?.code !== 11000) throw Error("Recap drafts unavailable");
