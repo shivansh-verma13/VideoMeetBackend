@@ -1,7 +1,7 @@
 import express from "express";
 
 // Mount at "/meeting-ai" (local mode) or "/netlify/meeting-ai" (pilot), next to the
-// other meeting-ai routers. Routes: GET /recap, POST /recap-edit, POST /recap-approve.
+// other meeting-ai routers. Routes: GET /recaps, GET /recap, POST /recap-edit, POST /recap-approve.
 //
 // Auth matches the sibling routers: a signed-in session is required (401 otherwise)
 // and responses are no-store. Same-origin enforcement is done by the server-wide
@@ -11,7 +11,7 @@ const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const isUuid = v => typeof v === "string" && uuid.test(v);
 
 export function openRecapRoutes(recaps, sessionUser, { sameOrigin } = {}) {
-  if (!recaps || !["get", "edit", "approve"].every(k => typeof recaps[k] === "function") || typeof sessionUser !== "function") return null;
+  if (!recaps || !["list", "get", "edit", "approve"].every(k => typeof recaps[k] === "function") || typeof sessionUser !== "function") return null;
   const router = express.Router();
   const tenantId = "public-videomeet";
 
@@ -34,6 +34,13 @@ export function openRecapRoutes(recaps, sessionUser, { sameOrigin } = {}) {
   };
   const exact = (b, keys) => b && typeof b === "object" && !Array.isArray(b) && Object.keys(b).sort().join(",") === keys;
 
+  router.get("/recaps", guard, async (req, res) => {
+    if (Object.keys(req.query).length) return res.sendStatus(400);
+    try {
+      const meetings = await recaps.list(res.locals.recapActor);
+      return meetings ? res.json({ meetings }) : res.sendStatus(404);
+    } catch { return res.sendStatus(503); }
+  });
   router.get("/recap", guard, async (req, res) => {
     const q = req.query;
     if (!exact(q, "epoch,roomId") || !isUuid(q.roomId) || !isUuid(q.epoch)) return res.sendStatus(400);

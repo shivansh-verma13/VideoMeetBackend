@@ -128,6 +128,25 @@ export function createRecapDrafts({ history, collection, tenantId = "public-vide
     return { draft, lines };
   }
 
+  // The actor's kept meetings, newest first, for Home, Meetings and Follow-ups. Reading the list never
+  // creates, changes or deletes a draft. Follow-ups come only from the actor's own approved draft.
+  async function list(actor) {
+    if (!actorOk(actor) || !stamp(now())) return null;
+    const refs = await history.locateRecentReviewedMeetings(actor, 6);
+    const rows = await Promise.all(refs.map(async ref => {
+      const lines = await history.readFinalizedSpeech(actor, ref);
+      if (!lines?.segments?.length || !stamp(lines.expiresAt) || lines.expiresAt <= now()) return null;
+      const draft = await collection.findOne({ _id: draftKey(tenantId, actor.accountId, lines.roomId), tenantId, accountId: actor.accountId });
+      const approved = draft?.state === "approved" && draft.epoch === lines.epoch && draft.revision === lines.revision;
+      return {
+        roomId: lines.roomId, epoch: lines.epoch, callAt: lines.expiresAt - retentionMs, expiresAt: lines.expiresAt,
+        lineCount: lines.segments.length, state: approved ? "approved" : "draft",
+        followUps: approved ? draft.items.filter(i => i.selected && i.kind === "commitment").map(({ id, text }) => ({ id, text })) : []
+      };
+    }));
+    return rows.filter(Boolean);
+  }
+
   async function get(actor, scope) {
     const loaded = await load(actor, scope);
     return loaded ? view(loaded.draft, loaded.lines, actor) : null;
@@ -205,5 +224,5 @@ export function createRecapDrafts({ history, collection, tenantId = "public-vide
     });
   }
 
-  return Object.freeze({ ensureIndexes, get, edit, approve, readApprovedForShare, purgeRoom, guardHistory });
+  return Object.freeze({ ensureIndexes, list, get, edit, approve, readApprovedForShare, purgeRoom, guardHistory });
 }

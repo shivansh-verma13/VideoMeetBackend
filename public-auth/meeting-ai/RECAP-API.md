@@ -15,6 +15,13 @@ same 404 for an outsider, unknown room, wrong epoch, expired or removed lines.
 `roomId` and `epoch` are the UUIDs from `GET /meeting-ai/history`. Bodies must contain EXACTLY the
 listed keys (otherwise 400). POST needs `Content-Type: application/json` (415), max 16 kb (413).
 
+### GET /meeting-ai/recaps
+200 `{meetings:[{roomId, epoch, callAt, expiresAt, lineCount, state:"draft"|"approved",
+followUps:[{id, text}]}]}`, newest first, at most the six most recent kept calls; empty array when
+there are none. No query (400), 401, 503. It never creates a draft. `followUps` are the included
+`commitment` points of the caller's own approved draft, so the other person's recap is never read.
+Local mode only, like the other recap routes.
+
 ### GET /meeting-ai/recap?roomId=<uuid>&epoch=<uuid>
 200 view (the draft is created on first read), 400, 401, 404, 503.
 
