@@ -20,7 +20,7 @@ listed keys (otherwise 400). POST needs `Content-Type: application/json` (415), 
 followUps:[{id, text}]}]}`, newest first, at most the six most recent kept calls; empty array when
 there are none. No query (400), 401, 503. It never creates a draft. `followUps` are the included
 `commitment` points of the caller's own approved draft, so the other person's recap is never read.
-Local mode only, like the other recap routes.
+Available wherever the other recap routes are.
 
 ### GET /meeting-ai/recap?roomId=<uuid>&epoch=<uuid>
 200 view (the draft is created on first read), 400, 401, 404, 503.
@@ -37,6 +37,18 @@ Body: `{roomId, epoch, version}` (explicit human action; the UI should only send
 - 200 view with `state:"approved"`, `version+1`, `approvedAt` (ms). Repeating it with the new
   version returns the same view. 409 on a stale version. 400 if the summary is empty or no item
   is selected. 404 not found.
+
+## Hosted pilot
+
+Off unless switched on. Render settings:
+
+- `VIDEOMEET_PUBLIC_RECAP_DRAFTS`: `off` (default), `testers` or `on`. Missing or invalid means off.
+- `VIDEOMEET_FEATURE_TESTER_IDS`: comma-separated account IDs for `testers`.
+
+It also needs public meeting AI (`VIDEOMEET_PUBLIC_MEETING_AI=true`). Requests use the signed Netlify
+routes. With the switch off the routes are 404. A signed-in account outside `testers` also gets 404.
+Each account may POST 60 times a minute (429 after that). Drafts are stored in `public_recap_drafts`.
+Removing a call's lines and deleting an account remove drafts whatever the switch says.
 
 ## View JSON
 ```

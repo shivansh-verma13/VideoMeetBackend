@@ -36,6 +36,7 @@ export async function openMongoAuthStore(uri, {mode = "staging"} = {}) {
     const guards = db.collection("auth_guards");
     const reviewedHistory = db.collection("public_reviewed_history");
     const reviewedVectors = db.collection("public_reviewed_vectors");
+    const recapDrafts = db.collection("public_recap_drafts");
     await accounts.createIndex({ id: 1 }, { unique: true });
     await sessions.createIndex({ expires: 1 }, { expireAfterSeconds: 0 });
     await sessions.createIndex({ id: 1 });
@@ -81,13 +82,33 @@ export async function openMongoAuthStore(uri, {mode = "staging"} = {}) {
           }),
           revokeRow:(filter,update)=>transaction(async opts=>{
             const result=await reviewedHistory.updateOne(filter,update,opts);
-            if(result.matchedCount)await reviewedVectors.deleteMany({tenantId:filter.tenantId,
-              roomId:filter.roomId,epoch:filter.epoch},opts);
+            if(result.matchedCount){
+              await reviewedVectors.deleteMany({tenantId:filter.tenantId,
+                roomId:filter.roomId,epoch:filter.epoch},opts);
+              // Always, whatever the recap switch says: earlier drafts quote these lines.
+              await recapDrafts.deleteMany({tenantId:filter.tenantId,roomId:filter.roomId},opts);
+            }
             return result;
           }),
         });
         await history.ensureIndexes();
         return Object.freeze({...history,atlas,atlasFailure});
+      },
+      async openPublicRecapDrafts({history,now=Date.now}={}) {
+        if (mode!=="public") throw Error("Only public accounts can keep public recap drafts.");
+        const {createRecapDrafts}=await import("./meeting-ai/recap-drafts.mjs");
+        const recaps=createRecapDrafts({history,collection:recapDrafts,now,
+          // Writing the saved-lines row serializes this insert with removal and account deletion.
+          insertDraft:draft=>transaction(async opts=>{
+            const touched=await reviewedHistory.updateOne({
+              _id:JSON.stringify([draft.tenantId,draft.roomId]),tenantId:draft.tenantId,roomId:draft.roomId,
+              epoch:draft.epoch,revision:draft.revision,participantIds:draft.accountId,state:"retained",
+              expiresAt:{$gt:now()}},{$inc:{draftWrites:1}},opts);
+            return touched.matchedCount ? recapDrafts.insertOne(draft,opts) : null;
+          }),
+        });
+        await recaps.ensureIndexes();
+        return recaps;
       },
       async openPublicRelayLedger(id) {
         if (mode!=="public") throw Error("Only public account storage can manage the public relay budget.");
@@ -182,6 +203,12 @@ export async function openMongoAuthStore(uri, {mode = "staging"} = {}) {
           if (!active.matchedCount) return false;
           const removed = await accounts.deleteOne({_id:key,id:userId,expected},opts);
           if (!removed.deletedCount) return false;
+          // Both people's drafts for these calls go, because each one quotes both speakers.
+          // Look the calls up before their rows are deleted.
+          const calls = await reviewedHistory.find({tenantId:"public-videomeet",participantIds:userId},
+            {...opts,projection:{roomId:1}}).toArray();
+          await recapDrafts.deleteMany({tenantId:"public-videomeet",
+            $or:[{accountId:userId},{roomId:{$in:calls.map(call=>call.roomId)}}]},opts);
           await reviewedHistory.deleteMany({tenantId:"public-videomeet",participantIds:userId},opts);
           await reviewedVectors.deleteMany({tenantId:"public-videomeet",participantIds:userId},opts);
           await sessions.deleteMany({id:userId},opts);
