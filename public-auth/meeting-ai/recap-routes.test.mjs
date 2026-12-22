@@ -91,3 +91,25 @@ test("optional sameOrigin hook yields 403 and a throwing session lookup yields 5
   assert.equal((await fetch(`http://127.0.0.1:${server.address().port}/recap${q}`)).status,503);
   assert.equal(openRecapRoutes(null,()=>null),null);
 });
+
+test("GET /recaps lists only the caller's kept meetings, creates no drafts and gives follow-ups only after their own approval",async t=>{
+  const {f,call}=await app(t);
+  assert.equal((await call("/recaps")).status,401);
+  assert.equal((await call("/recaps?accountId="+B,{user:A})).status,400);
+  assert.deepEqual(await (await call("/recaps",{user:OUT})).json(),{meetings:[]});
+  const res=await call("/recaps",{user:A});
+  assert.equal(res.headers.get("cache-control"),"no-store");
+  const [first]=(await res.json()).meetings;
+  assert.deepEqual([first.roomId,first.epoch,first.lineCount,first.state,first.followUps],[ROOM,EPOCH,5,"draft",[]]);
+  assert.equal(first.callAt,first.expiresAt-86400000);
+  assert.equal(await f.draftCol.countDocuments({}),0);
+  await call("/recap"+q,{user:A});
+  await call("/recap-approve",{user:A,body:{roomId:ROOM,epoch:EPOCH,version:1}});
+  const [mine]=(await (await call("/recaps",{user:A})).json()).meetings;
+  assert.equal(mine.state,"approved");
+  assert.deepEqual(mine.followUps.map(i=>i.text),["I'll send the signed copy by Friday."]);
+  const [theirs]=(await (await call("/recaps",{user:B})).json()).meetings;
+  assert.deepEqual([theirs.state,theirs.followUps],["draft",[]]);
+  await f.history.revoke(f.actor(B),f.scope);
+  assert.deepEqual(await (await call("/recaps",{user:A})).json(),{meetings:[]});
+});

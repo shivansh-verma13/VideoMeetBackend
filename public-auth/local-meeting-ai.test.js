@@ -160,6 +160,10 @@ test("full local flow: consent, confirmed line, keep, hang up, private recaps, a
   assert.equal(draft.items[0].text, text);
   assert.equal(draft.items[0].speaker, "you");
   const approve = { roomId, epoch, version: 1 };
+  const listed = (await host.get("/recaps")).body.meetings;
+  assert.deepEqual(listed.map(m => [m.roomId, m.state]), [[roomId, "draft"]]);
+  assert.deepEqual((await outsider.get("/recaps")).body, { meetings: [] });
+  assert.equal((await server.api("GET", "/meeting-ai/recaps")).status, 401);
   assert.equal((await host.post("/recap-approve", approve, { from: "https://unrelated.example" })).status, 403);
   assert.equal((await host.post("/recap-approve", approve, { from: null })).status, 403);
   assert.equal((await server.api("POST", "/Meeting-AI/recap-approve", { cookie: host.cookie, data: approve, from: null })).status, 403);
