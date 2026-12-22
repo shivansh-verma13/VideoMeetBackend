@@ -42,7 +42,7 @@ Tests that need a real MongoDB are skipped unless `VIDEOMEET_TEST_MONGODB_URI` p
 
 ## Hosted deployment
 
-The public account service is described in [RENDER_PUBLIC_AUTH.md](public-auth/release/RENDER_PUBLIC_AUTH.md), with launch conditions in [PUBLIC_LAUNCH.md](public-auth/PUBLIC_LAUNCH.md). Call links and local meeting tools are not enabled in the hosted setup. Keep secrets in the host's settings, never in the repository.
+The public account service is described in [RENDER_PUBLIC_AUTH.md](public-auth/release/RENDER_PUBLIC_AUTH.md), with launch conditions in [PUBLIC_LAUNCH.md](public-auth/PUBLIC_LAUNCH.md). The live site has one-to-one calling, captions and saved history switched on as a pilot. Call links, recap drafts and the local mode are not enabled in the hosted setup. Keep secrets in the host's settings, never in the repository.
 
 ## More detail
 
