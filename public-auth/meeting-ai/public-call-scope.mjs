@@ -60,6 +60,7 @@ export function createPublicCallScope({getBinding, isEligible, history, semantic
   }
   const state=(room,p)=>({roomId:room.id,expiresAt:room.expiresAt,
     optedIn:p.optedIn,consentVersion:p.version,bothOptedIn:room.peers.every(x=>x.optedIn),
+    peerOptedIn:room.peers.some(x=>x!==p&&x.optedIn),
     sharedLines:room.peers.every(x=>x.optedIn)?room.lines.map(({segmentId,text})=>({segmentId,text})):[],
     ...(history&&{transcriptRevision:room.transcriptRevision,
       keepVersion:p.keepVersion,keepApproved:room.approvals.get(p.userId)===room.transcriptRevision,

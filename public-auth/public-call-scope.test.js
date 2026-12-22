@@ -107,3 +107,13 @@ test("delayed speech from an earlier consent round cannot reappear after renewed
   assert.deepEqual((await scope.read(actor(b))).sharedLines,[]);
   assert.ok(await scope.appendReviewed(actor(a),{...line,consentVersion:3}));
 });
+
+test("each person learns that the other asked for captions, and only that", async () => {
+  const {a,b,actor,scope}=fixture();
+  const {roomId,consentVersion}=await scope.read(actor(a));
+  await scope.consent(actor(a),{roomId,consentVersion,optedIn:true});
+  assert.deepEqual([(await scope.read(actor(a))).peerOptedIn,(await scope.read(actor(b))).peerOptedIn],[false,true]);
+  assert.equal((await scope.read(actor(b))).bothOptedIn,false);
+  await scope.consent(actor(a),{roomId,consentVersion:1,optedIn:false});
+  assert.equal((await scope.read(actor(b))).peerOptedIn,false);
+});
