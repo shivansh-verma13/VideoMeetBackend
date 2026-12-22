@@ -108,6 +108,8 @@ export function createAuthRouter(config, { now = Date.now, maxAttempts = 5, onSe
   }
 
   router.sessionUser = (req) => config ? consumeSession(req) : null;
+  // Shared durable rate limits, for other signed-in actions such as creating call links.
+  router.attempt = (key, at, windowMs, limit) => store ? store.attempt(key, at, windowMs, limit) : false;
   router.close = () => store?.close();
 
   async function startSession(req, res, user, status = 200, verification) {

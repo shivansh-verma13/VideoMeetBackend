@@ -2,14 +2,17 @@ import {createHash,randomBytes} from "node:crypto";
 
 export const CALL_BROWSER_ORIGIN = "https://videomeeet.netlify.app";
 const TTL_MS=20_000;
-const cookieName="__Host-videomeet_session=";
+const cookieName="__Host-videomeet_session";
 const digest=value=>createHash("sha256").update(value).digest("hex");
 
-export function netlifyCallSessionKey(req) {
+// The same digest the auth store uses as its session key.
+export function sessionKeyFromCookie(req,name) {
   const values=(req.headers.cookie??"").split(";").map(v=>v.trim())
-    .filter(v=>v.startsWith(cookieName)).map(v=>v.slice(cookieName.length));
+    .filter(v=>v.startsWith(name+"=")).map(v=>v.slice(name.length+1));
   return values.length === 1 && /^[a-f0-9]{64}$/.test(values[0]) ? digest(values[0]) : null;
 }
+export const netlifyCallSessionKey=req=>sessionKeyFromCookie(req,cookieName);
+export const localCallSessionKey=req=>sessionKeyFromCookie(req,"videomeet_session");
 
 export function createNetlifyCallTickets({store, session, canSignal, now=Date.now}) {
   if (typeof store?.replace !== "function" || typeof store?.take !== "function" ||

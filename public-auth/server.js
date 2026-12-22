@@ -5,14 +5,17 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { Server } from "socket.io";
 import { authConfig, createAuthRouter } from "./auth.js";
 import { isVerifiedNetlifyRequest, readNetlifyProxyConfig } from "./netlify-proxy.js";
-import { CALL_BROWSER_ORIGIN, createNetlifyCallTickets, isDirectNetlifyWebSocket } from "./netlify-call-tickets.js";
+import { CALL_BROWSER_ORIGIN, createNetlifyCallTickets, isDirectNetlifyWebSocket, localCallSessionKey, netlifyCallSessionKey } from "./netlify-call-tickets.js";
 import { registerCallSignaling } from "./signaling.js";
+import { createCallRooms } from "./call-rooms.js";
 import { openPublicPrep } from "./meeting-ai/public-prep-route.mjs";
 
 import { createPublicCallScope } from "./meeting-ai/public-call-scope.mjs";
 import { openPublicCallRoutes } from "./meeting-ai/public-call-routes.mjs";
 import { openPublicHistory } from "./meeting-ai/public-history-routes.mjs";
 import { createPublicNotesExport } from "./meeting-ai/public-notes-export.mjs";
+import { openRecapRoutes } from "./meeting-ai/recap-routes.mjs";
+import { assertLocalAuth, assertNotHosted, createLocalMeetingAI, readLocalMeetingAI, requireLoopbackListener } from "./meeting-ai/local-meeting-ai.mjs";
 
 export function readVideoMeetConfig(env = process.env) {
   const auth = authConfig(env);
@@ -22,7 +25,12 @@ export function readVideoMeetConfig(env = process.env) {
   if (auth && !auth.secure && env.VIDEOMEET_ALLOW_INSECURE_LOOPBACK !== "true") {
     throw new Error("Product mode requires HTTPS; opt in explicitly to a loopback-only test.");
   }
-  const base = { auth, uiDir: env.VIDEOMEET_UI_DIR || null };
+  const base = {
+    auth, uiDir: env.VIDEOMEET_UI_DIR || null,
+    ...(readLocalMeetingAI(env, auth) && { localMeetingAI: true }),
+    // Loopback calls between two browsers on one computer need no STUN server.
+    ...(auth && !auth.secure && env.VIDEOMEET_LOCAL_ICE === "none" && { localIceDisabled: true }),
+  };
   try {
     const netlifyProxy = readNetlifyProxyConfig(env, auth);
     return netlifyProxy ? { ...base, netlifyProxy } : base;
@@ -33,9 +41,17 @@ export function readVideoMeetConfig(env = process.env) {
   }
 }
 
-export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy = null } = {}, {
-  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal, netlifyCallPilot, publicMeetingPrep, publicMeetingLive, publicNotesEnv,
+export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy = null, localMeetingAI = false, localIceDisabled = false } = {}, {
+  now = Date.now, sessionSweepMs = 10_000, authStore, relayBudget, betaCanSignal, netlifyCallPilot, publicMeetingPrep, publicMeetingLive, publicNotesEnv, semanticSearch,
 } = {}) {
+  if (localMeetingAI) {
+    // Checked again here because a config object can be built without readVideoMeetConfig.
+    assertNotHosted(process.env);
+    assertLocalAuth(auth);
+    if (netlifyProxy || netlifyCallPilot || authStore || relayBudget || betaCanSignal || publicMeetingLive || publicMeetingPrep || publicNotesEnv) {
+      throw new Error("Local meeting AI cannot be combined with hosted VideoMeet services.");
+    }
+  }
   const root = uiDir === null ? null : realpathSync(uiDir);
   if (root && !statSync(join(root, "index.html")).isFile()) throw new Error("Expected a built VideoMeet UI.");
   if (root && auth?.dbPath) {
@@ -50,8 +66,10 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   }
   const app = express().disable("x-powered-by");
   const server = createServer(app);
+  if (localMeetingAI) requireLoopbackListener(server);
   const io = new Server(server, { serveClient: false, ...(netlifyCallPilot ? {connectTimeout:5000} : {}), maxHttpBufferSize: 64 * 1024 });
   const directBindings = new WeakMap();
+  const localBindings = new WeakMap();
   const activeNetlifySockets = new Map();
   const appHost = auth ? new URL(auth.origin).host : null;
   const sameOrigin = (req, strict = false) => {
@@ -83,6 +101,10 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     try { return !!user && (localDirectCalls || (inviteCalls && (await betaCanSignal(user.id)) === true)); }
     catch { return false; }
   };
+  // Call links are local-only for now. Hosted modes get no registry, routes or socket events.
+  const callRooms = localDirectCalls ? createCallRooms({ now, attempt: users.attempt }) : null;
+  const localAI = localMeetingAI ? createLocalMeetingAI({ now, semantic: semanticSearch }) : null;
+  const meetingLive = localAI ?? publicMeetingLive;
   const publicPilot = auth?.secure && auth.mongoMode === "public" && netlifyProxy?.origin === CALL_BROWSER_ORIGIN
     && netlifyCallPilot && typeof authStore?.session === "function" ? netlifyCallPilot : null;
   const tickets = publicPilot ? createNetlifyCallTickets({
@@ -96,10 +118,10 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   };
 
   // Explicit injection only: the production launcher still leaves this off.
-  const publicHistory=typeof publicMeetingLive?.history?.persistClosed==="function" ? publicMeetingLive.history : null;
+  const publicHistory=typeof meetingLive?.history?.persistClosed==="function" ? meetingLive.history : null;
   // During a hosted rehearsal, AI is visible and usable only by the named
   // test accounts. This restriction never changes call admission.
-  const rehearsalIds=publicMeetingLive?.rehearsalIds;
+  const rehearsalIds=meetingLive?.rehearsalIds;
   const aiAccountAllowed=id=>!rehearsalIds || rehearsalIds.has(id);
   const aiSessionUser=async req=>{
     const user=await sessionUser(req);
@@ -109,11 +131,11 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     }
     return user&&aiAccountAllowed(user.id)?user:null;
   };
-  const publicCallScope=tickets && publicMeetingLive?.enabled===true
+  const publicCallScope=(tickets || localAI) && meetingLive?.enabled===true
     ? createPublicCallScope({getBinding:socket=>{
-      const binding=directBindings.get(socket);
+      const binding=(localAI ? localBindings : directBindings).get(socket);
       return binding&&aiAccountAllowed(binding.userId)?binding:null;
-    }, isEligible, history:publicHistory, semantic:publicMeetingLive.semantic, now}) : null;
+    }, isEligible, history:publicHistory, semantic:meetingLive.semantic, now}) : null;
 
   const publicNotes=publicCallScope && publicHistory && publicNotesEnv
     ? createPublicNotesExport({env:publicNotesEnv,history:publicHistory,sessionUser:aiSessionUser}) : null;
@@ -122,6 +144,12 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   app.use(["/auth", "/videomeet"], (req, res, next) => {
     res.set("Cache-Control", "no-store");
     if (auth && !sameOrigin(req)) return res.sendStatus(403);
+    next();
+  });
+  // Local meeting AI is same-origin. Every write must also carry this origin.
+  if (localAI) app.use("/meeting-ai", (req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    if (!sameOrigin(req, req.method !== "GET" && req.method !== "HEAD")) return res.sendStatus(403);
     next();
   });
   const siteConfig = async (req, res, proxied = false) => {
@@ -140,10 +168,14 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     ...(!proxied && inviteCalls ? { relayMode: "invite-beta" } : live ? {
       relayMode:"public-pilot", signalingOrigin:auth.origin, signalingTransport:"websocket-ticket",
     } : {}),
+    ...(!proxied && callRooms ? { callLinksEnabled: true } : {}),
+    ...(!proxied && localAI ? { publicMeetingAI: true, recapDraftsEnabled: true, localMeetingAI: true,
+      ...(localAI.semantic ? { semanticSearchModel: localAI.semantic.model } : {}) } : {}),
+    ...(!proxied && localDirectCalls && localIceDisabled ? { localIceServers: [] } : {}),
     callMode: live ? "public-pilot" : !proxied && inviteCalls ? "invite-beta" : !proxied && localDirectCalls ? "local-test" : "off",
-    ...(auth?.secure && auth.mongoMode !== "staging" ? {
+    ...(auth && auth.mongoMode !== "staging" ? {
       signupEnabled: auth.publicSignup === true && Boolean(auth.dbPath || auth.mongoUri || authStore),
-      accountDeletionEnabled: auth.mongoMode === "public" && typeof authStore?.deleteAccount === "function",
+      ...(auth.secure ? { accountDeletionEnabled: auth.mongoMode === "public" && typeof authStore?.deleteAccount === "function" } : {}),
     } : {}),
     });
   };
@@ -156,7 +188,10 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     netlifyRoutes.add("POST /videomeet/relay");
     netlifyRoutes.add("POST /videomeet/socket-ticket");
   }
-  const publicPrep=auth?.secure && auth.mongoMode==="public" && netlifyProxy?.origin===CALL_BROWSER_ORIGIN
+  const publicPrep=localAI
+    ? openPublicPrep({enabled:true,tenantId:"public-videomeet",ledger:localAI.history,semantic:localAI.semantic,available:()=>true},
+      {sessionUser,verifiedBrowser:req=>sameOrigin(req,true),now})
+    : auth?.secure && auth.mongoMode==="public" && netlifyProxy?.origin===CALL_BROWSER_ORIGIN
     ? openPublicPrep(publicMeetingPrep,{sessionUser:aiSessionUser,
       verifiedBrowser:req=>trustedProxyOrigins.get(req)===netlifyProxy.origin,now}) : null;
   if(publicPrep)netlifyRoutes.add("POST /meeting-ai/speech/retained-answer");
@@ -191,10 +226,13 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   });
   app.get("/netlify/videomeet/config", (req, res) => siteConfig(req, res, true));
   app.use("/netlify/auth", users);
-  if(publicCallScope)app.use("/netlify/meeting-ai",openPublicCallRoutes(publicCallScope,aiSessionUser,{allowKeep:Boolean(publicHistory)}));
-  if(publicNotes)app.use("/netlify/meeting-ai",publicNotes.router);
-  if(publicHistoryRoutes)app.use("/netlify/meeting-ai",publicHistoryRoutes);
-  if(publicPrep)app.use("/netlify/meeting-ai/speech/retained-answer",publicPrep);
+  const aiPath=localAI ? "/meeting-ai" : "/netlify/meeting-ai";
+  if(publicCallScope)app.use(aiPath,openPublicCallRoutes(publicCallScope,aiSessionUser,{allowKeep:Boolean(publicHistory),
+    sessionKey:localAI ? localCallSessionKey : netlifyCallSessionKey}));
+  if(publicNotes)app.use(aiPath,publicNotes.router);
+  if(publicHistoryRoutes)app.use(aiPath,publicHistoryRoutes);
+  if(publicPrep)app.use(aiPath+"/speech/retained-answer",publicPrep);
+  if(localAI)app.use(aiPath,openRecapRoutes(localAI.recaps,sessionUser));
   if (tickets) {
     app.post("/netlify/videomeet/relay", async (req,res) => {
       try {
@@ -221,10 +259,36 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
       return res.json({relayConfig: result.config, expiresAt: result.expiresAt, ...(result.readyAt ? {readyAt:result.readyAt} : {})});
     });
   }
+  if (callRooms) {
+    // The link ID is a secret: it is returned once to its host and never logged.
+    const caller = async (req, res) => {
+      if (!sameOrigin(req, true)) { res.sendStatus(403); return null; }
+      const user = await sessionUser(req);
+      if (!user) { res.status(401).json({ code: "sign_in_required" }); return null; }
+      if (!await canSignal(user)) { res.sendStatus(403); return null; }
+      return user;
+    };
+    app.post("/videomeet/calls", async (req, res) => {
+      try {
+        const user = await caller(req, res);
+        if (!user) return;
+        const { status, code, callId, expiresAt } = await callRooms.create(user);
+        res.status(status).json(status === 201 ? { callId, expiresAt } : { code });
+      } catch { res.status(503).json({ code: "calls_unavailable" }); }
+    });
+    app.delete("/videomeet/calls/:callId", async (req, res) => {
+      try {
+        const user = await caller(req, res);
+        if (user) res.sendStatus(signaling.closeRoom(req.params.callId, user.id) ? 204 : 404);
+      } catch { res.sendStatus(503); }
+    });
+  }
   app.use("/auth", users);
   if (root) {
     app.use(express.static(root, { dotfiles: "deny", index: false, redirect: false }));
     app.get(["/", "/screening", "/screening/*"], (_req, res) => {
+      // Call links live in the page URL, so other sites must never see it as a referrer.
+      if (callRooms) res.set("Referrer-Policy", "same-origin");
       res.set("Cache-Control", "no-cache").sendFile(join(root, "index.html"));
     });
   } else {
@@ -253,6 +317,8 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
     const user = await sessionUser(socket.request);
     if (!await canSignal(user)) return next(Error("Admission required"));
     socket.data.userId = user.id;
+    socket.data.username = user.username;
+    if (localAI) localBindings.set(socket, { userId: user.id, sessionKey: localCallSessionKey(socket.request) });
     return next();
   });
   io.on("connection", socket => {
@@ -267,7 +333,8 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
       socket.disconnect(true);
     });
   });
-  registerCallSignaling(io, {
+  const signaling = registerCallSignaling(io, {
+    rooms: callRooms, // userOf defaults to socket.data {userId, username}, set in io.use above.
     isEligible, now, onCallAccepted:publicCallScope?.opened, onCallClosed:publicCallScope?.closed,
     getSharedDeadline(caller, callee) {
       const from = directBindings.get(caller);
@@ -284,12 +351,16 @@ export function createVideoMeetServer({ auth = null, uiDir = null, netlifyProxy 
   const sweep = setInterval(async () => {
     if (sweeping) return;
     sweeping = true;
-    try { await recheckSockets(); } finally { sweeping = false; }
+    try {
+      await recheckSockets();
+      signaling.expireRooms(); // Covers link timers delayed by a sleeping computer.
+    } finally { sweeping = false; }
   }, sessionSweepMs);
   sweep.unref();
   let storeClosed = Promise.resolve();
   server.once("close", () => {
     clearInterval(sweep);
+    signaling.dispose();
     storeClosed = Promise.resolve(users.close());
   });
   return { app, server, io, ...(publicCallScope && {publicCallScope}), async close() { await io.close(); await storeClosed; } };
