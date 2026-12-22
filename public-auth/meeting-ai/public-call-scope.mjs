@@ -18,6 +18,8 @@ export function createPublicCallScope({getBinding, isEligible, history, semantic
       {socket:caller, userId:a.userId, sessionKey:a.sessionKey, optedIn:false, version:0},
       {socket:callee, userId:b.userId, sessionKey:b.sessionKey, optedIn:false, version:0},
     ]};
+    // Call links name their host. Without one the caller owns the kept lines.
+    room.ownerId=[a.userId,b.userId].includes(call.hostUserId) ? call.hostUserId : a.userId;
     room.approvals=new Map();
     for(const p of room.peers)p.keepVersion=0;
     byCall.set(call,room);
@@ -30,7 +32,7 @@ export function createPublicCallScope({getBinding, isEligible, history, semantic
     const keep=disposition==="hangup" && typeof history?.persistClosed==="function" && current(room) &&
       room.lines.length>0 && room.peers.every(p=>p.optedIn && room.approvals.get(p.userId)===room.transcriptRevision);
     const receipt=keep ? {tenantId:"public-videomeet",roomId:room.id,epoch:room.epoch,
-      revision:room.transcriptRevision,ownerId:room.peers[0].userId,closedAt:now(),
+      revision:room.transcriptRevision,ownerId:room.ownerId,closedAt:now(),
       participantIds:room.peers.map(p=>p.userId),approvals:room.peers.map(p=>({accountId:p.userId,
         epoch:room.epoch,revision:room.transcriptRevision})),
       segments:room.lines.map(({segmentId,speakerId,text})=>({segmentId,speakerId,text})),

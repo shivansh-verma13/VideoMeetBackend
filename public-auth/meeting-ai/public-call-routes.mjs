@@ -2,11 +2,11 @@ import express from "express";
 import {netlifyCallSessionKey} from "../netlify-call-tickets.js";
 
 const id=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-export function openPublicCallRoutes(scope, sessionUser,{allowKeep=false}={}) {
+export function openPublicCallRoutes(scope, sessionUser,{allowKeep=false,sessionKey=netlifyCallSessionKey}={}) {
   const router=express.Router();
   const authenticate=async(req,res,next)=>{
     res.set("Cache-Control","no-store");
-    const key=netlifyCallSessionKey(req);
+    const key=sessionKey(req);
     const user=key && await sessionUser(req);
     if(!user?.id)return res.sendStatus(401);
     res.locals.callActor={accountId:user.id,sessionKey:key};
